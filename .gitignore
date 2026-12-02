@@ -83,3 +83,4 @@ mobile/android/app/build/
 
 # discord bot runtime logs
 discord-bot/*.log
+discord-bot/scripts-panel.json

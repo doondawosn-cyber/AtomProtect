@@ -13,6 +13,10 @@ const {
   PermissionsBitField,
   AttachmentBuilder,
   MessageFlags,
+  ModalBuilder,
+  TextInputBuilder,
+  TextInputStyle,
+  StringSelectMenuBuilder,
 } = require("discord.js");
 const fs = require("fs");
 const path = require("path");
@@ -35,6 +39,203 @@ function loadConfig() {
 
 function saveConfig(cfg) {
   fs.writeFileSync(configPath, JSON.stringify(cfg, null, 2), "utf8");
+}
+
+// ---------------------------------------------------------------------------
+// Scripts panel ("/scripts") + its in-Discord embed maker ("/embedmaker").
+// Stored in scripts-panel.json so a posted panel keeps working across restarts
+// (button handlers re-read it live, keyed by stable per-script ids).
+// ---------------------------------------------------------------------------
+const panelPath = path.join(__dirname, "scripts-panel.json");
+const PANEL_DEFAULT_COLOR = "5865F2";
+const MAX_SCRIPTS = 24; // leaves a row free for the editor-back button in preview
+
+function defaultPanel() {
+  return {
+    header: {
+      title: "Hub Scripts",
+      intro: "Click a script below to see everything it can do.",
+      color: PANEL_DEFAULT_COLOR,
+    },
+    scripts: [],
+  };
+}
+
+function loadPanel() {
+  try {
+    const p = JSON.parse(fs.readFileSync(panelPath, "utf8"));
+    const d = defaultPanel();
+    return {
+      header: { ...d.header, ...(p.header || {}) },
+      scripts: Array.isArray(p.scripts) ? p.scripts : [],
+    };
+  } catch {
+    return defaultPanel();
+  }
+}
+
+function savePanel(panel) {
+  fs.writeFileSync(panelPath, JSON.stringify(panel, null, 2), "utf8");
+}
+
+function panelNewId() {
+  return Math.random().toString(36).slice(2, 8);
+}
+
+function panelColor(hex) {
+  const m = /^#?([0-9a-fA-F]{6})$/.exec(String(hex || "").trim());
+  return m ? parseInt(m[1], 16) : 0x5865f2;
+}
+
+function parseFeatures(raw) {
+  return String(raw || "")
+    .split(/\r?\n/)
+    .map((f) => f.replace(/^[-*•\s]+/, "").trim())
+    .filter(Boolean)
+    .slice(0, 25)
+    .map((f) => f.slice(0, 200));
+}
+
+// The public overview: title/intro + one field per script + a button per script.
+// withEditorBack adds a "Back to editor" row (used by the maker's Preview).
+function buildPanelOverview(panel, { withEditorBack = false } = {}) {
+  const embed = new EmbedBuilder()
+    .setTitle(panel.header.title || "Hub Scripts")
+    .setColor(panelColor(panel.header.color));
+
+  let desc = panel.header.intro ? `${panel.header.intro}\n\n` : "";
+  if (panel.scripts.length === 0) desc += "_No scripts have been added yet._";
+  embed.setDescription(desc ? desc.slice(0, 4096) : null);
+
+  for (const s of panel.scripts.slice(0, MAX_SCRIPTS)) {
+    embed.addFields({
+      name: `${s.emoji ? s.emoji + " " : ""}${s.name}`.slice(0, 256),
+      value: (s.desc || "—").slice(0, 1024),
+      inline: true,
+    });
+  }
+
+  const maxButtons = withEditorBack ? 20 : 25;
+  const rows = [];
+  let row = new ActionRowBuilder();
+  panel.scripts.slice(0, maxButtons).forEach((s, i) => {
+    if (i > 0 && i % 5 === 0) {
+      rows.push(row);
+      row = new ActionRowBuilder();
+    }
+    const btn = new ButtonBuilder()
+      .setCustomId(`sv:${s.id}`)
+      .setLabel(s.name.slice(0, 80))
+      .setStyle(ButtonStyle.Secondary);
+    if (s.emoji) {
+      try {
+        btn.setEmoji(s.emoji);
+      } catch {}
+    }
+    row.addComponents(btn);
+  });
+  if (row.components.length) rows.push(row);
+  if (withEditorBack) {
+    rows.push(
+      new ActionRowBuilder().addComponents(
+        new ButtonBuilder().setCustomId("em_manage_back").setLabel("Back to editor").setStyle(ButtonStyle.Primary)
+      )
+    );
+  }
+  return { embeds: [embed], components: rows };
+}
+
+// A single script's feature view (replaces the overview in-place), with a Back button.
+function buildScriptFeatures(panel, id) {
+  const s = panel.scripts.find((x) => x.id === id);
+  if (!s) return buildPanelOverview(panel);
+  const embed = new EmbedBuilder()
+    .setTitle(`${s.emoji ? s.emoji + " " : ""}${s.name}`.slice(0, 256))
+    .setColor(panelColor(panel.header.color));
+  let d = s.desc ? `${s.desc}\n\n` : "";
+  d += "**Features**\n";
+  d += s.features && s.features.length ? s.features.map((f) => `• ${f}`).join("\n") : "_No features listed yet._";
+  embed.setDescription(d.slice(0, 4096));
+  const back = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId("svback").setLabel("Back to all scripts").setStyle(ButtonStyle.Secondary)
+  );
+  return { embeds: [embed], components: [back] };
+}
+
+// The ephemeral editor shown by /embedmaker.
+function buildPanelEditor(panel) {
+  const embed = new EmbedBuilder()
+    .setTitle("Scripts panel editor")
+    .setColor(panelColor(panel.header.color))
+    .setDescription(
+      `**Title:** ${panel.header.title || "—"}\n` +
+        `**Intro:** ${panel.header.intro || "—"}\n` +
+        `**Scripts:** ${panel.scripts.length}/${MAX_SCRIPTS}`
+    );
+  if (panel.scripts.length) {
+    embed.addFields({
+      name: "Current scripts",
+      value: panel.scripts
+        .map((s, i) => `${i + 1}. **${s.name}** — ${(s.features || []).length} feature(s)`)
+        .join("\n")
+        .slice(0, 1024),
+    });
+  }
+  const hasScripts = panel.scripts.length > 0;
+  const full = panel.scripts.length >= MAX_SCRIPTS;
+  const row1 = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId("em_add").setLabel("Add script").setStyle(ButtonStyle.Success).setDisabled(full),
+    new ButtonBuilder().setCustomId("em_edit").setLabel("Edit script").setStyle(ButtonStyle.Primary).setDisabled(!hasScripts),
+    new ButtonBuilder().setCustomId("em_remove").setLabel("Remove script").setStyle(ButtonStyle.Danger).setDisabled(!hasScripts)
+  );
+  const row2 = new ActionRowBuilder().addComponents(
+    new ButtonBuilder().setCustomId("em_header").setLabel("Edit title/intro").setStyle(ButtonStyle.Secondary),
+    new ButtonBuilder().setCustomId("em_preview").setLabel("Preview").setStyle(ButtonStyle.Secondary).setDisabled(!hasScripts),
+    new ButtonBuilder().setCustomId("em_post").setLabel("Post to channel").setStyle(ButtonStyle.Success).setDisabled(!hasScripts)
+  );
+  return { embeds: [embed], components: [row1, row2], flags: MessageFlags.Ephemeral };
+}
+
+// Modal for adding/editing a script. Pre-filled when editing.
+function buildScriptModal(customId, script) {
+  const modal = new ModalBuilder().setCustomId(customId).setTitle(script ? "Edit script" : "Add a script");
+  const name = new TextInputBuilder()
+    .setCustomId("name")
+    .setLabel("Script name")
+    .setStyle(TextInputStyle.Short)
+    .setMaxLength(80)
+    .setRequired(true);
+  const desc = new TextInputBuilder()
+    .setCustomId("desc")
+    .setLabel("Short description")
+    .setStyle(TextInputStyle.Paragraph)
+    .setMaxLength(300)
+    .setRequired(false);
+  const features = new TextInputBuilder()
+    .setCustomId("features")
+    .setLabel("Features (one per line)")
+    .setStyle(TextInputStyle.Paragraph)
+    .setMaxLength(2000)
+    .setRequired(false);
+  const emoji = new TextInputBuilder()
+    .setCustomId("emoji")
+    .setLabel("Emoji (optional, e.g. 🎯)")
+    .setStyle(TextInputStyle.Short)
+    .setMaxLength(40)
+    .setRequired(false);
+  if (script) {
+    name.setValue(script.name || "");
+    if (script.desc) desc.setValue(script.desc);
+    if (script.features && script.features.length) features.setValue(script.features.join("\n"));
+    if (script.emoji) emoji.setValue(script.emoji);
+  }
+  modal.addComponents(
+    new ActionRowBuilder().addComponents(name),
+    new ActionRowBuilder().addComponents(desc),
+    new ActionRowBuilder().addComponents(features),
+    new ActionRowBuilder().addComponents(emoji)
+  );
+  return modal;
 }
 
 let config = loadConfig();
@@ -1107,6 +1308,205 @@ client.on("interactionCreate", async (interaction) => {
         .editReply({ content: "❌ Failed to save the transcript, so the ticket was left open. Check the bot's permissions and try again." })
         .catch(() => {});
     }
+  }
+
+  // ==========================================================================
+  // SCRIPTS PANEL + EMBED MAKER
+  // ==========================================================================
+
+  // /scripts — admin posts the live panel into the current channel.
+  if (interaction.isChatInputCommand() && interaction.commandName === "scripts") {
+    if (!isOwner) {
+      return interaction.reply({
+        content: "Only the server owner or administrators can post the scripts panel.",
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+    const panel = loadPanel();
+    if (panel.scripts.length === 0) {
+      return interaction.reply({
+        content: "No scripts are set up yet. Run `/embedmaker` to add some first.",
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+    await interaction.channel.send(buildPanelOverview(panel));
+    return interaction.reply({ content: "✅ Scripts panel posted.", flags: MessageFlags.Ephemeral });
+  }
+
+  // /embedmaker — admin-only editor for the scripts panel.
+  if (interaction.isChatInputCommand() && interaction.commandName === "embedmaker") {
+    if (!isOwner) {
+      return interaction.reply({
+        content: "Only the server owner or administrators can use the embed maker.",
+        flags: MessageFlags.Ephemeral,
+      });
+    }
+    return interaction.reply(buildPanelEditor(loadPanel()));
+  }
+
+  // Editor: back to the editor view.
+  if (interaction.isButton() && interaction.customId === "em_manage_back") {
+    return interaction.update(buildPanelEditor(loadPanel()));
+  }
+
+  // Editor: "Add script" -> modal.
+  if (interaction.isButton() && interaction.customId === "em_add") {
+    if (!isOwner) return;
+    return interaction.showModal(buildScriptModal("em_add_modal"));
+  }
+
+  // Editor: add-script modal submitted.
+  if (interaction.isModalSubmit() && interaction.customId === "em_add_modal") {
+    const panel = loadPanel();
+    if (panel.scripts.length >= MAX_SCRIPTS) {
+      return interaction.reply({ content: `You can have at most ${MAX_SCRIPTS} scripts.`, flags: MessageFlags.Ephemeral });
+    }
+    const name = interaction.fields.getTextInputValue("name").trim();
+    if (!name) {
+      return interaction.reply({ content: "A script name is required.", flags: MessageFlags.Ephemeral });
+    }
+    panel.scripts.push({
+      id: panelNewId(),
+      name: name.slice(0, 80),
+      desc: interaction.fields.getTextInputValue("desc").trim().slice(0, 300),
+      features: parseFeatures(interaction.fields.getTextInputValue("features")),
+      emoji: interaction.fields.getTextInputValue("emoji").trim().slice(0, 40),
+    });
+    savePanel(panel);
+    return interaction.update(buildPanelEditor(panel));
+  }
+
+  // Editor: "Edit script" -> pick which one.
+  if (interaction.isButton() && interaction.customId === "em_edit") {
+    const panel = loadPanel();
+    if (panel.scripts.length === 0) return interaction.update(buildPanelEditor(panel));
+    const select = new StringSelectMenuBuilder()
+      .setCustomId("em_edit_select")
+      .setPlaceholder("Pick a script to edit")
+      .addOptions(panel.scripts.map((s) => ({ label: s.name.slice(0, 100), value: s.id })));
+    const back = new ButtonBuilder().setCustomId("em_manage_back").setLabel("Cancel").setStyle(ButtonStyle.Secondary);
+    return interaction.update({
+      embeds: [new EmbedBuilder().setTitle("Edit a script").setColor(panelColor(panel.header.color)).setDescription("Choose which script to edit.")],
+      components: [new ActionRowBuilder().addComponents(select), new ActionRowBuilder().addComponents(back)],
+    });
+  }
+
+  // Editor: a script was chosen to edit -> prefilled modal.
+  if (interaction.isStringSelectMenu() && interaction.customId === "em_edit_select") {
+    const panel = loadPanel();
+    const s = panel.scripts.find((x) => x.id === interaction.values[0]);
+    if (!s) return interaction.update(buildPanelEditor(panel));
+    return interaction.showModal(buildScriptModal(`em_edit_modal:${s.id}`, s));
+  }
+
+  // Editor: edit-script modal submitted.
+  if (interaction.isModalSubmit() && interaction.customId.startsWith("em_edit_modal:")) {
+    const id = interaction.customId.split(":")[1];
+    const panel = loadPanel();
+    const s = panel.scripts.find((x) => x.id === id);
+    if (!s) return interaction.reply({ content: "That script no longer exists.", flags: MessageFlags.Ephemeral });
+    const name = interaction.fields.getTextInputValue("name").trim();
+    if (!name) return interaction.reply({ content: "A script name is required.", flags: MessageFlags.Ephemeral });
+    s.name = name.slice(0, 80);
+    s.desc = interaction.fields.getTextInputValue("desc").trim().slice(0, 300);
+    s.features = parseFeatures(interaction.fields.getTextInputValue("features"));
+    s.emoji = interaction.fields.getTextInputValue("emoji").trim().slice(0, 40);
+    savePanel(panel);
+    return interaction.update(buildPanelEditor(panel));
+  }
+
+  // Editor: "Remove script" -> pick which one.
+  if (interaction.isButton() && interaction.customId === "em_remove") {
+    const panel = loadPanel();
+    if (panel.scripts.length === 0) return interaction.update(buildPanelEditor(panel));
+    const select = new StringSelectMenuBuilder()
+      .setCustomId("em_remove_select")
+      .setPlaceholder("Pick a script to remove")
+      .addOptions(panel.scripts.map((s) => ({ label: s.name.slice(0, 100), value: s.id })));
+    const back = new ButtonBuilder().setCustomId("em_manage_back").setLabel("Cancel").setStyle(ButtonStyle.Secondary);
+    return interaction.update({
+      embeds: [new EmbedBuilder().setTitle("Remove a script").setColor(0xef4444).setDescription("Choose which script to delete. This can't be undone.")],
+      components: [new ActionRowBuilder().addComponents(select), new ActionRowBuilder().addComponents(back)],
+    });
+  }
+
+  // Editor: a script was chosen to remove.
+  if (interaction.isStringSelectMenu() && interaction.customId === "em_remove_select") {
+    const panel = loadPanel();
+    panel.scripts = panel.scripts.filter((x) => x.id !== interaction.values[0]);
+    savePanel(panel);
+    return interaction.update(buildPanelEditor(panel));
+  }
+
+  // Editor: "Edit title/intro" -> modal.
+  if (interaction.isButton() && interaction.customId === "em_header") {
+    const panel = loadPanel();
+    const modal = new ModalBuilder().setCustomId("em_header_modal").setTitle("Panel header");
+    const title = new TextInputBuilder()
+      .setCustomId("title")
+      .setLabel("Title")
+      .setStyle(TextInputStyle.Short)
+      .setMaxLength(240)
+      .setRequired(true)
+      .setValue(panel.header.title || "");
+    const intro = new TextInputBuilder()
+      .setCustomId("intro")
+      .setLabel("Intro text (shown above the scripts)")
+      .setStyle(TextInputStyle.Paragraph)
+      .setMaxLength(1000)
+      .setRequired(false)
+      .setValue(panel.header.intro || "");
+    const color = new TextInputBuilder()
+      .setCustomId("color")
+      .setLabel("Color hex (e.g. 5865F2)")
+      .setStyle(TextInputStyle.Short)
+      .setMaxLength(7)
+      .setRequired(false)
+      .setValue(panel.header.color || PANEL_DEFAULT_COLOR);
+    modal.addComponents(
+      new ActionRowBuilder().addComponents(title),
+      new ActionRowBuilder().addComponents(intro),
+      new ActionRowBuilder().addComponents(color)
+    );
+    return interaction.showModal(modal);
+  }
+
+  // Editor: header modal submitted.
+  if (interaction.isModalSubmit() && interaction.customId === "em_header_modal") {
+    const panel = loadPanel();
+    panel.header.title = interaction.fields.getTextInputValue("title").trim().slice(0, 240) || "Hub Scripts";
+    panel.header.intro = interaction.fields.getTextInputValue("intro").trim().slice(0, 1000);
+    const colorRaw = interaction.fields.getTextInputValue("color").trim();
+    panel.header.color = /^#?[0-9a-fA-F]{6}$/.test(colorRaw) ? colorRaw.replace("#", "") : PANEL_DEFAULT_COLOR;
+    savePanel(panel);
+    return interaction.update(buildPanelEditor(panel));
+  }
+
+  // Editor: live preview (overview + working buttons, plus a back-to-editor row).
+  if (interaction.isButton() && interaction.customId === "em_preview") {
+    return interaction.update(buildPanelOverview(loadPanel(), { withEditorBack: true }));
+  }
+
+  // Editor: post the panel into the channel.
+  if (interaction.isButton() && interaction.customId === "em_post") {
+    if (!isOwner) return;
+    const panel = loadPanel();
+    if (panel.scripts.length === 0) {
+      return interaction.reply({ content: "Add at least one script first.", flags: MessageFlags.Ephemeral });
+    }
+    await interaction.channel.send(buildPanelOverview(panel));
+    return interaction.reply({ content: "✅ Scripts panel posted to this channel.", flags: MessageFlags.Ephemeral });
+  }
+
+  // Public panel: a script button swaps the message to that script's features.
+  if (interaction.isButton() && interaction.customId.startsWith("sv:")) {
+    const id = interaction.customId.slice(3);
+    return interaction.update(buildScriptFeatures(loadPanel(), id));
+  }
+
+  // Public panel: "Back to all scripts".
+  if (interaction.isButton() && interaction.customId === "svback") {
+    return interaction.update(buildPanelOverview(loadPanel()));
   }
 });
 
