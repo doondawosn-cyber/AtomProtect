@@ -40,6 +40,20 @@ export async function POST(req: NextRequest) {
       );
     }
 
+    // 3. Per-IP throughput throttle on the whole checkpoint flow.
+    // The endpoint previously had no rate limit, so an automated bypasser could hammer
+    // start_step/verify_step as fast as the network allowed. A full, legitimate run is only ~10
+    // calls (start + a few steps, each start_step/verify_step, plus the odd retry), so 40 requests
+    // per minute is generous for real players while capping a bot to ~40/min — which, combined with
+    // the server-side dwell timer and proof-of-work, makes automated key farming slow and costly.
+    // Cross-instance via dbService.rateLimit (KV → Postgres → in-memory fallback).
+    if (!(await dbService.rateLimit("checkpoint-flow", ip, 40, 60))) {
+      return NextResponse.json(
+        { success: false, error: "Too many checkpoint requests. Please slow down and try again shortly." },
+        { status: 429, headers: { "Retry-After": "30" } }
+      );
+    }
+
     // ACTION: START SESSION
     if (action === "start") {
       const { script_slug, script_id } = body;

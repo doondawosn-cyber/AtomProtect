@@ -20,13 +20,20 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: result.error || "GitHub sync failed" }, { status: 400 });
       }
       const updatedScript = await dbService.getScriptBySlug(target);
+      // SECURITY (#18): never ship the per-script GitHub PAT back to the browser.
+      const safeScript = updatedScript
+        ? (() => {
+            const { github_token, ...rest } = updatedScript as typeof updatedScript & { github_token?: string | null };
+            return { ...rest, has_github_token: Boolean(github_token) };
+          })()
+        : null;
       return NextResponse.json({
         success: true,
         message: `Successfully synchronized ${result.filesCount} files from GitHub.`,
         commitSha: result.commitSha,
         files: result.files,
         entryFile: result.entryFile,
-        script: updatedScript,
+        script: safeScript,
       });
     }
 

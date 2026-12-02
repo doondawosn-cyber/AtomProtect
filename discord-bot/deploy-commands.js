@@ -4,7 +4,12 @@ const fs = require("fs");
 const path = require("path");
 
 const configPath = path.join(__dirname, "config.json");
-const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+let config = {};
+try {
+  config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+} catch {
+  // config.json missing/invalid: fall back to environment variables below
+}
 
 const token = process.env.DISCORD_BOT_TOKEN || config.token;
 const clientId = process.env.DISCORD_CLIENT_ID || config.clientId;

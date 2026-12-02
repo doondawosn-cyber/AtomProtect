@@ -5,6 +5,17 @@ import { isAuthenticated } from "@/lib/auth";
 import { adminAlert } from "@/lib/alerts";
 import { obfuscateLuauVM, bundleModules, verifyLuauBytecode } from "@/lib/obfuscator";
 
+// SECURITY (#18): `github_token` is a per-script GitHub Personal Access Token. It is needed only
+// server-side (lib/github-sync.ts) and must never be shipped to the admin browser, where it would
+// sit in page memory, network logs and any future XSS payload's reach. Strip it from every
+// browser-facing script object and expose only a boolean so the dashboard can show "token set".
+// (The DB keeps the real value; saves that omit the field preserve it — the clients never send it
+// back on edit, so nothing downstream breaks.)
+function stripScriptSecrets<T extends { github_token?: string | null }>(s: T): Omit<T, "github_token"> & { has_github_token: boolean } {
+  const { github_token, ...rest } = s;
+  return { ...rest, has_github_token: Boolean(github_token) };
+}
+
 export async function GET() {
   const authed = (await isAuthenticated());
   // Public callers only ever see a handful of metadata fields, so don't load every script's
@@ -24,7 +35,7 @@ export async function GET() {
       }));
     return NextResponse.json({ scripts: publicScripts });
   }
-  return NextResponse.json({ scripts });
+  return NextResponse.json({ scripts: scripts.map(stripScriptSecrets) });
 }
 
 export async function POST(req: NextRequest) {
@@ -122,7 +133,7 @@ export async function POST(req: NextRequest) {
     await dbService.snapshotScript(cleanSlug, body.id ? "Updated" : "Created");
     void dbService.audit(body.id ? "scripts.update" : "scripts.create", { target: script.id, details: { slug: cleanSlug, preset: vmPreset } });
 
-    return NextResponse.json({ success: true, script, stats });
+    return NextResponse.json({ success: true, script: stripScriptSecrets(script), stats });
   } catch (err: unknown) {
     const errorMsg = err instanceof Error ? err.message : "Error saving script";
     return NextResponse.json({ error: errorMsg }, { status: 500 });
@@ -245,7 +256,7 @@ export async function PATCH(req: NextRequest) {
     void dbService.audit("scripts.update", { target: updatedScript.id, details: { slug: updatedScript.slug } });
     return NextResponse.json({
       success: true,
-      script: updatedScript,
+      script: stripScriptSecrets(updatedScript),
       message: `Updated without resetting loadstring (/${updatedScript.slug}).`,
     });
   } catch (err: unknown) {

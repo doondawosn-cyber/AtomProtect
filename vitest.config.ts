@@ -19,6 +19,8 @@ export default defineConfig({
       KV_REST_API_TOKEN: "",
       SENTRY_DSN: "",
       NEXT_PUBLIC_SENTRY_DSN: "",
+      // Fixed secret so the anti-bypass token suite can sign/verify deterministically.
+      ANTI_BYPASS_SECRET: "test-anti-bypass-secret-do-not-use-in-prod",
     },
   },
 });

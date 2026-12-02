@@ -567,24 +567,48 @@ ALTER TABLE public.dev_messages ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.staff_reviews ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.system_settings ENABLE ROW LEVEL SECURITY;
 
--- Grant Full Service Role & Authenticated Access
+-- LOCKDOWN: RLS on (above), NO permissive policies, and anon/authenticated stripped of every
+-- privilege. The server only ever talks to the database with the service_role / secret key, which
+-- bypasses RLS by design — so the app keeps full access while the *public* anon key (the one that
+-- ships to browsers / the mobile app) can read and write nothing.
+--
+-- SECURITY: this file previously created `CREATE POLICY ... FOR ALL USING (true) WITH CHECK (true)`
+-- (which, with no role clause, applies to `public` = anon + authenticated) AND left anon holding the
+-- default table grants. That made every table — keys, script source, sessions, ban lists, and the
+-- Discord bot token in system_settings — world-readable and world-writable to anyone who had the
+-- public anon key, through `/rest/v1/*`. The block below removes that. (Mirrors migration/001_schema.sql.)
+
+-- Drop the old world-open policies if they exist (idempotent migration from an older database).
 DO $$
 DECLARE
     tbl text;
     tables text[] := ARRAY[
-        'mobile_devices', 'admin_sessions', 'admin_notifications', 'loader_configs', 
-        'scripts', 'keys', 'sessions', 'session_commands', 'execution_logs', 
-        'client_errors', 'global_announcements', 'checkpoints', 'checkpoint_logs', 
-        'bypass_attempts', 'banned_ips', 'banned_hwids', 'creator_profile', 
-        'chatroom_messages', 'chatroom_blacklist', 'dev_messages', 'staff_reviews', 
+        'mobile_devices', 'admin_sessions', 'admin_notifications', 'loader_configs',
+        'scripts', 'keys', 'sessions', 'session_commands', 'execution_logs',
+        'client_errors', 'global_announcements', 'checkpoints', 'checkpoint_logs',
+        'bypass_attempts', 'banned_ips', 'banned_hwids', 'creator_profile',
+        'chatroom_messages', 'chatroom_blacklist', 'dev_messages', 'staff_reviews',
         'system_settings'
     ];
 BEGIN
     FOREACH tbl IN ARRAY tables LOOP
         EXECUTE format('DROP POLICY IF EXISTS "Full access policy on %I" ON public.%I', tbl, tbl);
-        EXECUTE format('CREATE POLICY "Full access policy on %I" ON public.%I FOR ALL USING (true) WITH CHECK (true)', tbl, tbl);
     END LOOP;
 END $$;
+
+-- Revoke everything from the public/anon/authenticated roles (current objects + future defaults).
+REVOKE ALL ON ALL TABLES    IN SCHEMA public FROM anon, authenticated;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM anon, authenticated;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM public, anon, authenticated;
+
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL     ON TABLES    FROM anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL     ON SEQUENCES FROM anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM public, anon, authenticated;
+
+-- The server's service_role key keeps full access (it bypasses RLS anyway; these grants are explicit).
+GRANT ALL     ON ALL TABLES    IN SCHEMA public TO service_role;
+GRANT ALL     ON ALL SEQUENCES IN SCHEMA public TO service_role;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO service_role;
 
 -- ============================================================================
 -- 24. Safe Seed Rows (Idempotent: ON CONFLICT DO NOTHING)
@@ -664,5 +688,5 @@ BEGIN
         LIMIT 200
     );
 END;
-$$ LANGUAGE plpgsql SECURITY DEFINER;
+$$ LANGUAGE plpgsql SECURITY DEFINER SET search_path = '';
 

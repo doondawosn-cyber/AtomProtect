@@ -187,9 +187,11 @@ export async function POST(req: NextRequest) {
       const proto = req.headers.get("x-forwarded-proto") || "http";
       const loadstring = `loadstring(game:HttpGet("${proto}://${host}/api/loader/${script.slug}"))()`;
 
+      // SECURITY (#18): strip the per-script GitHub PAT before streaming the record to the browser.
+      const { github_token: _ght, ...safeScript } = script as typeof script & { github_token?: string | null };
       await sendEvent("complete", {
         success: true,
-        script,
+        script: { ...safeScript, has_github_token: Boolean(_ght) },
         loadstring,
         stats: {
           rawSize: `${(rawSizeBytes / 1024).toFixed(1)} KB`,

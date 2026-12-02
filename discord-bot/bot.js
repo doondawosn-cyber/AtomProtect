@@ -12,6 +12,7 @@ const {
   EmbedBuilder,
   PermissionsBitField,
   AttachmentBuilder,
+  MessageFlags,
 } = require("discord.js");
 const fs = require("fs");
 const path = require("path");
@@ -54,7 +55,15 @@ const setupSessions = new Map();
 const ticketSetupSessions = new Map();
 const updateSecondSessions = new Map();
 
-client.once("ready", () => {
+// Replies when a wizard step is clicked after the bot restarted / session was lost
+function expiredSession(interaction) {
+  return interaction.update({
+    content: "❌ This setup session expired (the bot may have restarted). Please run the command again.",
+    components: [],
+  });
+}
+
+client.once("clientReady", () => {
   console.log(`[AeroBot] Logged in as ${client.user.tag}`);
 });
 
@@ -410,7 +419,7 @@ client.on("interactionCreate", async (interaction) => {
     if (!isOwner) {
       return interaction.reply({
         content: "Only the server owner or administrators can run this setup command.",
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
 
@@ -426,14 +435,14 @@ client.on("interactionCreate", async (interaction) => {
     return interaction.reply({
       content: "**Step 1/4:** Which channel should users verify in?",
       components: [row],
-      ephemeral: true,
+      flags: MessageFlags.Ephemeral,
     });
   }
 
   // Step 1 -> Step 2: Verification Channel -> Select Join/Leave Logs Channel
   if (interaction.isChannelSelectMenu() && interaction.customId === "setup_select_verify_channel") {
     const session = setupSessions.get(interaction.user.id);
-    if (!session) return;
+    if (!session) return expiredSession(interaction);
 
     session.data.channelId = interaction.values[0];
     session.step = 2;
@@ -454,7 +463,7 @@ client.on("interactionCreate", async (interaction) => {
   // Step 2 -> Step 3: Logs Channel -> Select Initial Join Role
   if (interaction.isChannelSelectMenu() && interaction.customId === "setup_select_logs_channel") {
     const session = setupSessions.get(interaction.user.id);
-    if (!session) return;
+    if (!session) return expiredSession(interaction);
 
     session.data.logsChannelId = interaction.values[0];
     session.step = 3;
@@ -474,7 +483,7 @@ client.on("interactionCreate", async (interaction) => {
   // Step 3 -> Step 4: Join Role -> Select Verified Role
   if (interaction.isRoleSelectMenu() && interaction.customId === "setup_select_join_role") {
     const session = setupSessions.get(interaction.user.id);
-    if (!session) return;
+    if (!session) return expiredSession(interaction);
 
     session.data.joinRoleId = interaction.values[0];
     session.step = 4;
@@ -494,7 +503,10 @@ client.on("interactionCreate", async (interaction) => {
   // Step 4 (Finalize): Verified Role
   if (interaction.isRoleSelectMenu() && interaction.customId === "setup_select_verified_role") {
     const session = setupSessions.get(interaction.user.id);
-    if (!session) return;
+    if (!session) return expiredSession(interaction);
+
+    // Acknowledge immediately: Discord drops interactions not answered within 3s
+    await interaction.deferUpdate();
 
     session.data.verifiedRoleId = interaction.values[0];
 
@@ -526,10 +538,18 @@ client.on("interactionCreate", async (interaction) => {
 
       const buttonRow = new ActionRowBuilder().addComponents(verifyButton);
 
-      await targetChannel.send({ embeds: [verifyEmbed], components: [buttonRow] });
+      try {
+        await targetChannel.send({ embeds: [verifyEmbed], components: [buttonRow] });
+      } catch (err) {
+        console.error("[AeroBot] Failed to post verification panel:", err);
+        return interaction.editReply({
+          content: `⚠️ Settings were saved, but I couldn't post the panel in <#${session.data.channelId}>. Give me View Channel + Send Messages + Embed Links there and run \`/setup\` again.`,
+          components: [],
+        });
+      }
     }
 
-    return interaction.update({
+    return interaction.editReply({
       content: `Verification & Logging setup complete.\n• Verify Channel: <#${session.data.channelId}>\n• Join/Leave Logs: <#${session.data.logsChannelId}>\n• Initial Join Role: <@&${session.data.joinRoleId}>\n• Verified Role: <@&${session.data.verifiedRoleId}>\nVerification panel posted in <#${session.data.channelId}>.`,
       components: [],
     });
@@ -542,7 +562,7 @@ client.on("interactionCreate", async (interaction) => {
     if (!isOwner) {
       return interaction.reply({
         content: "Only the server owner or administrators can run this setup command.",
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
 
@@ -558,14 +578,14 @@ client.on("interactionCreate", async (interaction) => {
     return interaction.reply({
       content: "**Step 1/4:** Which channel should users create tickets from?",
       components: [row],
-      ephemeral: true,
+      flags: MessageFlags.Ephemeral,
     });
   }
 
   // Step 1: Panel Channel
   if (interaction.isChannelSelectMenu() && interaction.customId === "tickets_select_panel_channel") {
     const session = ticketSetupSessions.get(interaction.user.id);
-    if (!session) return;
+    if (!session) return expiredSession(interaction);
 
     session.data.panelChannelId = interaction.values[0];
     session.step = 2;
@@ -586,7 +606,7 @@ client.on("interactionCreate", async (interaction) => {
   // Step 2: Category
   if (interaction.isChannelSelectMenu() && interaction.customId === "tickets_select_category") {
     const session = ticketSetupSessions.get(interaction.user.id);
-    if (!session) return;
+    if (!session) return expiredSession(interaction);
 
     session.data.categoryId = interaction.values[0];
     session.step = 3;
@@ -607,7 +627,7 @@ client.on("interactionCreate", async (interaction) => {
   // Step 3: Transcript Channel
   if (interaction.isChannelSelectMenu() && interaction.customId === "tickets_select_transcript_channel") {
     const session = ticketSetupSessions.get(interaction.user.id);
-    if (!session) return;
+    if (!session) return expiredSession(interaction);
 
     session.data.transcriptChannelId = interaction.values[0];
     session.step = 4;
@@ -627,7 +647,10 @@ client.on("interactionCreate", async (interaction) => {
   // Step 4: Helper Role (Finalize Tickets)
   if (interaction.isRoleSelectMenu() && interaction.customId === "tickets_select_helper_role") {
     const session = ticketSetupSessions.get(interaction.user.id);
-    if (!session) return;
+    if (!session) return expiredSession(interaction);
+
+    // Acknowledge immediately: Discord drops interactions not answered within 3s
+    await interaction.deferUpdate();
 
     session.data.helperRoleId = interaction.values[0];
 
@@ -658,10 +681,18 @@ client.on("interactionCreate", async (interaction) => {
 
       const buttonRow = new ActionRowBuilder().addComponents(ticketButton);
 
-      await panelChannel.send({ embeds: [ticketEmbed], components: [buttonRow] });
+      try {
+        await panelChannel.send({ embeds: [ticketEmbed], components: [buttonRow] });
+      } catch (err) {
+        console.error("[AeroBot] Failed to post ticket panel:", err);
+        return interaction.editReply({
+          content: `⚠️ Settings were saved, but I couldn't post the panel in <#${session.data.panelChannelId}>. Give me View Channel + Send Messages + Embed Links there and run \`/setuptickets\` again.`,
+          components: [],
+        });
+      }
     }
 
-    return interaction.update({
+    return interaction.editReply({
       content: `Ticket system setup complete.\n• Panel: <#${session.data.panelChannelId}>\n• Category: <#${session.data.categoryId}>\n• Transcripts: <#${session.data.transcriptChannelId}>\n• Helper Role: <@&${session.data.helperRoleId}>\nTicket panel posted in <#${session.data.panelChannelId}>.`,
       components: [],
     });
@@ -674,11 +705,11 @@ client.on("interactionCreate", async (interaction) => {
     if (!isOwner) {
       return interaction.reply({
         content: "Only the server owner or administrators can run this update command.",
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
 
-    await interaction.deferReply({ ephemeral: true });
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
     const targetRole = interaction.options.getRole("role");
     if (targetRole) {
@@ -714,7 +745,7 @@ client.on("interactionCreate", async (interaction) => {
     if (!isOwner) {
       return interaction.reply({
         content: "Only the server owner or administrators can perform this action.",
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
 
@@ -740,7 +771,7 @@ client.on("interactionCreate", async (interaction) => {
     if (!isOwner) {
       return interaction.reply({
         content: "Only the server owner or administrators can run this command.",
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
 
@@ -750,7 +781,7 @@ client.on("interactionCreate", async (interaction) => {
 
     // If both roles were supplied directly in the command
     if (fromRole && toRole) {
-      await interaction.deferReply({ ephemeral: true });
+      await interaction.deferReply({ flags: MessageFlags.Ephemeral });
       return transferRoleMembers(interaction, fromRole, toRole, removeOldRole);
     }
 
@@ -770,7 +801,7 @@ client.on("interactionCreate", async (interaction) => {
       return interaction.reply({
         content: `Selected source role: <@&${fromRole.id}>.\nNow select the destination role to transfer these members to:`,
         components: [row],
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
 
@@ -788,7 +819,7 @@ client.on("interactionCreate", async (interaction) => {
     return interaction.reply({
       content: "**Step 1/2:** Select the role containing the members you want to transfer:",
       components: [row],
-      ephemeral: true,
+      flags: MessageFlags.Ephemeral,
     });
   }
 
@@ -797,7 +828,7 @@ client.on("interactionCreate", async (interaction) => {
     if (!isOwner) {
       return interaction.reply({
         content: "Only the server owner or administrators can perform this action.",
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
 
@@ -822,7 +853,7 @@ client.on("interactionCreate", async (interaction) => {
     if (!isOwner) {
       return interaction.reply({
         content: "Only the server owner or administrators can perform this action.",
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
 
@@ -863,7 +894,7 @@ client.on("interactionCreate", async (interaction) => {
     if (!verifiedRoleId) {
       return interaction.reply({
         content: "Verification role is not configured yet. Please contact an administrator.",
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
 
@@ -871,9 +902,14 @@ client.on("interactionCreate", async (interaction) => {
       const member = interaction.member;
       const verifiedRole = interaction.guild.roles.cache.get(verifiedRoleId);
 
-      if (verifiedRole) {
-        await member.roles.add(verifiedRole);
+      if (!verifiedRole) {
+        return interaction.reply({
+          content: "The verified role no longer exists. Please contact an administrator to re-run `/setup`.",
+          flags: MessageFlags.Ephemeral,
+        });
       }
+
+      await member.roles.add(verifiedRole);
       if (joinRoleId) {
         const joinRole = interaction.guild.roles.cache.get(joinRoleId);
         if (joinRole && member.roles.cache.has(joinRoleId)) {
@@ -883,13 +919,13 @@ client.on("interactionCreate", async (interaction) => {
 
       return interaction.reply({
         content: "Verification complete. Access granted.",
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     } catch (err) {
       console.error(err);
       return interaction.reply({
         content: "Could not assign verified role. Ensure the bot role is positioned above the target role.",
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
   }
@@ -902,20 +938,26 @@ client.on("interactionCreate", async (interaction) => {
     const categoryId = config.tickets?.categoryId;
     const helperRoleId = config.tickets?.helperRoleId;
 
+    // Channel name is sanitized the same way for creation and the duplicate check
+    // (usernames may contain "." etc., which would otherwise never match and allow duplicates)
+    const channelName = `ticket-${interaction.user.username.toLowerCase().replace(/[^a-z0-9_-]/g, "") || interaction.user.id}`;
+
     // Check if user already has an open ticket
     const existingTicket = interaction.guild.channels.cache.find(
-      (c) => c.name === `ticket-${interaction.user.username.toLowerCase()}` && c.parentId === categoryId
+      (c) => c.name === channelName && (!categoryId || c.parentId === categoryId)
     );
 
     if (existingTicket) {
       return interaction.reply({
         content: `You already have an open ticket in <#${existingTicket.id}>.`,
-        ephemeral: true,
+        flags: MessageFlags.Ephemeral,
       });
     }
 
+    // Channel creation can exceed Discord's 3s response window
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
     try {
-      const channelName = `ticket-${interaction.user.username.toLowerCase().replace(/[^a-z0-9_-]/g, "")}`;
 
       const permissionOverwrites = [
         {
@@ -937,6 +979,9 @@ client.on("interactionCreate", async (interaction) => {
             PermissionsBitField.Flags.ViewChannel,
             PermissionsBitField.Flags.SendMessages,
             PermissionsBitField.Flags.ManageChannels,
+            PermissionsBitField.Flags.ReadMessageHistory, // needed to build the transcript
+            PermissionsBitField.Flags.EmbedLinks,
+            PermissionsBitField.Flags.AttachFiles,
           ],
         },
       ];
@@ -964,7 +1009,9 @@ client.on("interactionCreate", async (interaction) => {
       const ticketWelcome = new EmbedBuilder()
         .setTitle(`Ticket: ${interaction.user.username}`)
         .setDescription(
-          `Welcome <@${interaction.user.id}>. Describe your issue or question below.\nSupport staff with <@&${helperRoleId || "Helper"}> have access to assist you.`
+          `Welcome <@${interaction.user.id}>. Describe your issue or question below.\n${
+            helperRoleId ? `Support staff with <@&${helperRoleId}> have access to assist you.` : "Support staff will assist you shortly."
+          }`
         )
         .setColor(0x5865f2)
         .setTimestamp();
@@ -982,15 +1029,13 @@ client.on("interactionCreate", async (interaction) => {
         components: [row],
       });
 
-      return interaction.reply({
+      return interaction.editReply({
         content: `Ticket created: <#${ticketChannel.id}>`,
-        ephemeral: true,
       });
     } catch (err) {
-      console.error(err);
-      return interaction.reply({
+      console.error("[AeroBot] Error creating ticket:", err);
+      return interaction.editReply({
         content: "Error creating ticket channel. Check bot channel management permissions.",
-        ephemeral: true,
       });
     }
   }
@@ -1007,6 +1052,11 @@ client.on("interactionCreate", async (interaction) => {
     });
 
     try {
+      // Sanity check: only ever delete ticket channels
+      if (!interaction.channel.name.startsWith("ticket-")) {
+        return interaction.editReply({ content: "❌ This is not a ticket channel." });
+      }
+
       // Fetch messages for transcript
       const messages = await interaction.channel.messages.fetch({ limit: 100 });
       const sorted = Array.from(messages.values()).reverse();
@@ -1018,7 +1068,9 @@ client.on("interactionCreate", async (interaction) => {
       transcriptText += `-------------------------\n\n`;
 
       sorted.forEach((m) => {
-        transcriptText += `[${m.createdAt.toISOString()}] ${m.author.tag}: ${m.content}\n`;
+        const attachments = m.attachments.size ? ` [attachments: ${m.attachments.map((a) => a.url).join(", ")}]` : "";
+        const embedNote = m.embeds.length && !m.content ? " [embed]" : "";
+        transcriptText += `[${m.createdAt.toISOString()}] ${m.author.tag}: ${m.content}${embedNote}${attachments}\n`;
       });
 
       if (transcriptChannelId) {
@@ -1049,14 +1101,27 @@ client.on("interactionCreate", async (interaction) => {
         }
       }, 5000);
     } catch (err) {
+      // Channel is NOT deleted here, so no conversation is lost without a transcript
       console.error("Error generating transcript:", err);
+      await interaction
+        .editReply({ content: "❌ Failed to save the transcript, so the ticket was left open. Check the bot's permissions and try again." })
+        .catch(() => {});
     }
   }
 });
 
+client.on("error", (err) => console.error("[AeroBot] Client error:", err));
+process.on("unhandledRejection", (err) => console.error("[AeroBot] Unhandled rejection:", err));
+
 if (token) {
   client.login(token).catch((err) => {
-    console.log("[AeroBot] Bot token not connected yet. Set token in config.json to start.");
+    console.error(`[AeroBot] Login failed: ${err.message}`);
+    if (/disallowed intents/i.test(err.message)) {
+      console.error("[AeroBot] Enable Server Members + Message Content intents in the Developer Portal > Bot tab.");
+    } else if (/invalid token|TokenInvalid/i.test(err.message)) {
+      console.error("[AeroBot] The token in config.json / DISCORD_BOT_TOKEN is invalid.");
+    }
+    process.exit(1);
   });
 } else {
   console.log("[AeroBot] No token provided in config.json. Add token to start bot.");

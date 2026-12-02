@@ -567,24 +567,44 @@ ALTER TABLE public.dev_messages ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.staff_reviews ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.system_settings ENABLE ROW LEVEL SECURITY;
 
--- Grant Full Service Role & Authenticated Access
+-- LOCKDOWN: RLS on (above), NO permissive policies, anon/authenticated stripped of all privileges.
+-- The server only uses the service_role / secret key (which bypasses RLS), so the app keeps full
+-- access while the public anon key that ships to clients can read/write nothing.
+--
+-- SECURITY: this block previously created `FOR ALL USING (true) WITH CHECK (true)` policies (which,
+-- with no role clause, apply to `public` = anon + authenticated) and left anon holding default
+-- grants, making every table world-readable/writable via the public anon key. (Mirrors
+-- migration/001_schema.sql and supabase_schema.sql.)
+
+-- Drop the old world-open policies if they exist (idempotent migration from an older database).
 DO $$
 DECLARE
     tbl text;
     tables text[] := ARRAY[
-        'mobile_devices', 'admin_sessions', 'admin_notifications', 'loader_configs', 
-        'scripts', 'keys', 'sessions', 'session_commands', 'execution_logs', 
-        'client_errors', 'global_announcements', 'checkpoints', 'checkpoint_logs', 
-        'bypass_attempts', 'banned_ips', 'banned_hwids', 'creator_profile', 
-        'chatroom_messages', 'chatroom_blacklist', 'dev_messages', 'staff_reviews', 
+        'mobile_devices', 'admin_sessions', 'admin_notifications', 'loader_configs',
+        'scripts', 'keys', 'sessions', 'session_commands', 'execution_logs',
+        'client_errors', 'global_announcements', 'checkpoints', 'checkpoint_logs',
+        'bypass_attempts', 'banned_ips', 'banned_hwids', 'creator_profile',
+        'chatroom_messages', 'chatroom_blacklist', 'dev_messages', 'staff_reviews',
         'system_settings'
     ];
 BEGIN
     FOREACH tbl IN ARRAY tables LOOP
         EXECUTE format('DROP POLICY IF EXISTS "Full access policy on %I" ON public.%I', tbl, tbl);
-        EXECUTE format('CREATE POLICY "Full access policy on %I" ON public.%I FOR ALL USING (true) WITH CHECK (true)', tbl, tbl);
     END LOOP;
 END $$;
+
+REVOKE ALL ON ALL TABLES    IN SCHEMA public FROM anon, authenticated;
+REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM anon, authenticated;
+REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM public, anon, authenticated;
+
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL     ON TABLES    FROM anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE ALL     ON SEQUENCES FROM anon, authenticated;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public REVOKE EXECUTE ON FUNCTIONS FROM public, anon, authenticated;
+
+GRANT ALL     ON ALL TABLES    IN SCHEMA public TO service_role;
+GRANT ALL     ON ALL SEQUENCES IN SCHEMA public TO service_role;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public TO service_role;
 
 -- ============================================================================
 -- 24. Safe Seed Rows (Idempotent: ON CONFLICT DO NOTHING)

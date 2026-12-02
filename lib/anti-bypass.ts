@@ -98,8 +98,16 @@ export function verifySignedToken<T extends object>(
 }
 
 // Difficulty 4 (~65k SHA-256 hashes on average, well under a second in a browser) — 16x the
-// cost of the old default of 3, which was trivially cheap to automate.
-export const POW_DIFFICULTY = 4;
+// cost of the old default of 3, which was trivially cheap to automate. Raising it by one more
+// (hex) nibble multiplies the attacker's work by 16 while staying imperceptible for a real
+// browser/mobile client, so it is tunable per deployment via ANTI_BYPASS_POW_DIFFICULTY.
+// Clamped to 3..6 so a typo can't make the challenge impossible (6 ≈ 16M hashes, still ~1s in JS)
+// or trivially cheap.
+const configuredPowDifficulty = Number(process.env.ANTI_BYPASS_POW_DIFFICULTY);
+export const POW_DIFFICULTY =
+  Number.isFinite(configuredPowDifficulty) && configuredPowDifficulty >= 3 && configuredPowDifficulty <= 6
+    ? Math.floor(configuredPowDifficulty)
+    : 4;
 
 export function generatePoWChallenge(difficulty = POW_DIFFICULTY): { nonce: string; difficulty: number } {
   return {

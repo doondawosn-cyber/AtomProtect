@@ -26,6 +26,12 @@ Both commands are restricted to the server owner and administrators:
   * Creates private channels with permissions configured for the user, helper role, and bot.
   * Generates and logs full transcripts when closed before deleting the channel.
 
+* `/update [role]`: Assigns a role to every human member who currently has no roles (pick the role in the command or from a dropdown).
+
+* `/updatesecond [from] [to] [remove_old_role]`: Moves all members of one role to another; set `remove_old_role` to false to copy instead of move.
+
+The bot's role must be above any role it assigns, and it needs **Manage Roles** and **Manage Channels**.
+
 ## Quick Setup
 
 1. Open [Discord Developer Portal](https://discord.com/developers/applications) and create a bot.
