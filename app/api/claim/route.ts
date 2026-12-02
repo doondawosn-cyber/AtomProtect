@@ -260,7 +260,7 @@ export async function POST(req: NextRequest) {
           { status: 401 }
         );
       }
-      const membership = await checkMembership(who.id);
+      const membership = await checkMembership(who.accessToken);
       if (membership === "not_member") {
         return NextResponse.json(
           { error: "Join our Discord server first, then try again.", discord_status: membership },

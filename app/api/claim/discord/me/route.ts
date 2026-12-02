@@ -12,7 +12,7 @@ export async function GET(req: NextRequest) {
   }
   const who = readIdentity(req);
   if (!who) return NextResponse.json({ available: true, signed_in: false });
-  const status = await checkMembership(who.id);
+  const status = await checkMembership(who.accessToken);
   return NextResponse.json(
     { available: true, signed_in: true, tag: who.tag, status },
     { headers: { "Cache-Control": "no-store" } }

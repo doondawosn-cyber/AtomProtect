@@ -33,14 +33,14 @@ export async function GET(req: NextRequest) {
   if (state?.s) back.searchParams.set("script", state.s);
   if (state?.h) back.searchParams.set("hwid", state.h);
 
-  const finish = (status: string, identity?: { id: string; tag: string }) => {
+  const finish = (status: string, identity?: { id: string; tag: string; accessToken: string }) => {
     back.searchParams.set("discord", status);
     const res = NextResponse.redirect(back);
     res.cookies.set({ name: DISCORD_STATE_COOKIE, value: "", path: "/", maxAge: 0 });
     if (identity) {
       res.cookies.set({
         name: DISCORD_ID_COOKIE,
-        value: signIdentity(identity.id, identity.tag),
+        value: signIdentity(identity.id, identity.tag, identity.accessToken),
         httpOnly: true,
         secure: isHttps(req),
         sameSite: "lax",
@@ -65,8 +65,8 @@ export async function GET(req: NextRequest) {
   const user = await exchangeCodeForUser(code, redirectUri(req));
   if (!user) return finish("failed");
 
-  const membership = await checkMembership(user.id);
-  // Identity is stored either way so the page can say who is signed in and what's missing;
-  // the claim API re-checks membership live before handing out a key.
+  const membership = await checkMembership(user.accessToken);
+  // Identity (incl. access token) is stored either way so the page can poll membership and the
+  // claim API can re-check live before handing out a key.
   return finish(membership, user);
 }

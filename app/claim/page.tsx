@@ -1001,6 +1001,27 @@ export default function ClaimKeyPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [claimMethod, discordMe, scriptSlug, step, loading]);
 
+  // Discord mode: once signed in but not yet a verified member, re-check membership on a timer so
+  // joining + verifying in the server is detected automatically (no manual button). Stops as soon
+  // as they're verified (auto-claim takes over) or after a few minutes.
+  useEffect(() => {
+    if (claimMethod !== "discord_oauth") return;
+    if (step === "claimed") return;
+    if (!discordMe?.available || !discordMe.signed_in) return;
+    if (discordMe.status === "verified") return;
+    let polls = 0;
+    const id = setInterval(() => {
+      polls += 1;
+      if (polls > 60) {
+        clearInterval(id);
+        return;
+      }
+      refreshDiscordMe();
+    }, 3500);
+    return () => clearInterval(id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [claimMethod, discordMe?.available, discordMe?.signed_in, discordMe?.status, step]);
+
   // Claim key handler (validates claim_token with server)
   const handleClaimKey = async () => {
     if (!scriptSlug && availableScripts.length > 0) {
@@ -1340,105 +1361,96 @@ export default function ClaimKeyPage() {
                   (() => {
                     const signedIn = Boolean(discordMe?.signed_in);
                     const st = discordMe?.status;
-                    const joined = signedIn && (st === "verified" || st === "not_verified");
-                    const verified = signedIn && st === "verified";
-                    const stepBadge = (done: boolean, known: boolean) =>
-                      done ? (
-                        <Badge tone="success">
-                          <CheckCircle2 className="size-3" />
-                          Done
-                        </Badge>
-                      ) : known ? (
-                        <Badge tone="warning">Required</Badge>
-                      ) : (
-                        <Badge>To do</Badge>
-                      );
+                    const unavailable = Boolean(discordMe && !discordMe.available);
                     return (
-                      <Card variant="inset" className="space-y-4 p-4">
-                        {discordMe && !discordMe.available && (
+                      <Card variant="inset" className="space-y-3 p-4">
+                        {unavailable && (
                           <Alert tone="warning" icon={<AlertCircle />}>
                             Discord sign-in isn&apos;t set up yet. Please check back soon.
                           </Alert>
                         )}
 
-                        <div className="space-y-2">
-                          <div className="flex items-center justify-between gap-2 text-body-sm font-semibold text-fg">
-                            <span>Step 1: Join our Discord server</span>
-                            {stepBadge(joined, signedIn)}
-                          </div>
-                          <a
-                            href={discordInvite}
-                            target="_blank"
-                            rel="noreferrer"
-                            className={buttonClasses({
-                              variant: "secondary",
-                              size: "md",
-                              className: "w-full",
-                            })}
-                          >
-                            <span>Join Discord server</span>
-                            <ExternalLink />
-                          </a>
-                        </div>
-
-                        <div className="space-y-1 border-t border-line pt-3">
-                          <div className="flex items-center justify-between gap-2 text-body-sm font-semibold text-fg">
-                            <span>Step 2: Verify in the server</span>
-                            {stepBadge(verified, signedIn && joined)}
-                          </div>
-                          <p className="text-body-sm text-fg-muted">
-                            Open the verification channel and press <strong className="text-fg">Verify</strong>.
-                          </p>
-                        </div>
-
-                        <div className="space-y-2 border-t border-line pt-3">
-                          <div className="flex items-center justify-between gap-2 text-body-sm font-semibold text-fg">
-                            <span>Step 3: Sign in with Discord</span>
-                            {stepBadge(signedIn, false)}
-                          </div>
-                          {signedIn ? (
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="truncate text-body-sm text-fg-muted">
-                                Signed in as <strong className="text-fg">{discordMe?.tag}</strong>
-                              </span>
-                              <div className="flex shrink-0 items-center gap-1.5">
-                                <Button
-                                  variant="secondary"
-                                  size="xs"
-                                  onClick={refreshDiscordMe}
-                                  disabled={discordChecking}
-                                >
-                                  <RefreshCw className={discordChecking ? "animate-spin motion-reduce:animate-none" : undefined} />
-                                  <span>Re-check</span>
-                                </Button>
-                                <Button variant="ghost" size="xs" onClick={signOutDiscord}>
-                                  Switch account
-                                </Button>
-                              </div>
-                            </div>
-                          ) : (
+                        {!signedIn ? (
+                          /* ONE button: it sends them to Discord to authorize; after that we
+                             auto-detect when they've joined + verified in the server. */
+                          <>
+                            <p className="text-body-sm text-fg-muted">
+                              Verify with Discord to get your key. You&apos;ll need to be in our server and verified.
+                            </p>
                             <a
-                              href={discordStartUrl()}
-                              aria-disabled={discordMe ? !discordMe.available : false}
+                              href={unavailable ? undefined : discordStartUrl()}
+                              aria-disabled={unavailable}
                               className={buttonClasses({
                                 variant: "primary",
                                 size: "lg",
                                 className: cn(
                                   "w-full bg-[#5865F2] text-white hover:bg-[#4752C4] active:bg-[#4752C4]",
-                                  discordMe && !discordMe.available && "pointer-events-none opacity-50",
+                                  unavailable && "pointer-events-none opacity-50",
                                 ),
                               })}
                             >
-                              <span>Continue with Discord</span>
+                              <span>Verify with Discord</span>
                               <ArrowRight />
                             </a>
-                          )}
-                          {signedIn && st === "error" && (
-                            <p className="text-caption text-fg-subtle">
-                              Couldn&apos;t reach Discord just now. Press Re-check in a moment.
-                            </p>
-                          )}
-                        </div>
+                          </>
+                        ) : st === "verified" ? (
+                          <div className="flex items-center gap-2 text-body-sm text-success-text">
+                            <CheckCircle2 className="size-4" />
+                            <span>
+                              Verified as <strong>{discordMe?.tag}</strong> — unlocking your key...
+                            </span>
+                          </div>
+                        ) : (
+                          /* Signed in, but not a verified member yet. Show the invite and poll
+                             automatically — the moment they join + verify, the key is claimed. */
+                          <div className="space-y-3">
+                            <div className="flex items-start gap-2">
+                              <RefreshCw className="mt-0.5 size-4 shrink-0 animate-spin text-accent-text motion-reduce:animate-none" />
+                              <div className="min-w-0">
+                                <p className="text-body-sm font-semibold text-fg">
+                                  {st === "not_member"
+                                    ? "Join our server to finish"
+                                    : st === "error"
+                                    ? "Checking your membership..."
+                                    : "Verify in our server to finish"}
+                                </p>
+                                <p className="text-caption text-fg-subtle">
+                                  Signed in as {discordMe?.tag}.{" "}
+                                  {st === "not_member"
+                                    ? "Join below, then press Verify in the server."
+                                    : st === "not_verified"
+                                    ? "Press Verify in the verification channel."
+                                    : "One moment..."}{" "}
+                                  This page unlocks automatically.
+                                </p>
+                              </div>
+                            </div>
+
+                            <a
+                              href={discordInvite}
+                              target="_blank"
+                              rel="noreferrer"
+                              className={buttonClasses({
+                                variant: "primary",
+                                size: "lg",
+                                className: "w-full bg-[#5865F2] text-white hover:bg-[#4752C4] active:bg-[#4752C4]",
+                              })}
+                            >
+                              <span>{st === "not_member" ? "Join Discord server" : "Open Discord"}</span>
+                              <ExternalLink />
+                            </a>
+
+                            <div className="flex items-center justify-between gap-2 border-t border-line pt-2">
+                              <Button variant="secondary" size="xs" onClick={refreshDiscordMe} disabled={discordChecking}>
+                                <RefreshCw className={discordChecking ? "animate-spin motion-reduce:animate-none" : undefined} />
+                                <span>Check now</span>
+                              </Button>
+                              <Button variant="ghost" size="xs" onClick={signOutDiscord}>
+                                Use a different account
+                              </Button>
+                            </div>
+                          </div>
+                        )}
                       </Card>
                     );
                   })()

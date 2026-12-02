@@ -4,7 +4,7 @@
 import crypto from "crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { createSignedToken } from "@/lib/anti-bypass";
-import { DISCORD_STATE_COOKIE, discordConfig, discordConfigured, isHttps, redirectUri } from "@/lib/discord-oauth";
+import { DISCORD_SCOPES, DISCORD_STATE_COOKIE, discordConfig, discordConfigured, isHttps, redirectUri } from "@/lib/discord-oauth";
 
 export const dynamic = "force-dynamic";
 
@@ -33,9 +33,9 @@ export async function GET(req: NextRequest) {
   auth.searchParams.set("client_id", discordConfig().clientId);
   auth.searchParams.set("response_type", "code");
   auth.searchParams.set("redirect_uri", redirectUri(req));
-  auth.searchParams.set("scope", "identify");
+  auth.searchParams.set("scope", DISCORD_SCOPES);
   auth.searchParams.set("state", state);
-  auth.searchParams.set("prompt", "none");
+  // No prompt=none: the guilds.members.read scope needs a consent screen the first time.
 
   const res = NextResponse.redirect(auth);
   // Binds the OAuth round-trip to this browser (CSRF / login-fixation guard).
