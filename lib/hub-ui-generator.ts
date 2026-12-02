@@ -75,6 +75,10 @@ export function generateHubUI(baseUrl: string, hub: HubRecord, scripts: ScriptRe
       if (s.universe_id) parts.push(`universe = ${Math.trunc(Number(s.universe_id))}`);
       parts.push(`media = ${luaNumList(s.game_media)}`);
       parts.push(`free = ${isScriptFree(hub, s) ? "true" : "false"}`);
+      if (s.is_maintenance) {
+        parts.push(`maint = true`);
+        if (s.maintenance_message) parts.push(`maintMsg = ${luaQuote(String(s.maintenance_message).slice(0, 200))}`);
+      }
       return "  { " + parts.join(", ") + " },";
     })
     .join("\n");
@@ -369,7 +373,8 @@ local cards = {}
 for i, e in ipairs(order) do
   local ok = supports(e)
   local lobby = (not ok) and has(e.lobby, game.PlaceId)
-  local c = { entry = e, ok = ok, lobby = lobby, images = {}, imgIndex = 1 }
+  local maint = e.maint == true
+  local c = { entry = e, ok = ok, lobby = lobby, maint = maint, images = {}, imgIndex = 1 }
   for _, id in ipairs(e.media or {}) do c.images[#c.images + 1] = "rbxassetid://" .. id end
 
   local root = mk("Frame", { BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5),
@@ -388,6 +393,15 @@ for i, e in ipairs(order) do
   c.imgB = mk("ImageLabel", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ScaleType = Enum.ScaleType.Crop,
     Image = "", ImageTransparency = 1, ZIndex = 4 }, card)
   corner(c.imgB, 12)
+  if maint then
+    -- Greyed out: Roblox has no saturation filter for images, so tint the screenshots down
+    -- and wash them with a neutral grey layer (sits under the shade + caption).
+    c.imgA.ImageColor3 = rgb(150, 150, 150)
+    c.imgB.ImageColor3 = rgb(150, 150, 150)
+    local wash = mk("Frame", { BackgroundColor3 = rgb(62, 62, 68), BackgroundTransparency = 0.28, BorderSizePixel = 0,
+      Size = UDim2.fromScale(1, 1), ZIndex = 5 }, card)
+    corner(wash, 12)
+  end
   local shade = mk("Frame", { BackgroundColor3 = T.black, BorderSizePixel = 0, Size = UDim2.fromScale(1, 1), ZIndex = 5 }, card)
   corner(shade, 12)
   mk("UIGradient", { Rotation = 90, Transparency = NumberSequence.new({
@@ -402,15 +416,28 @@ for i, e in ipairs(order) do
   muted(cap, { Text = e.name, TextSize = SMALL and 9 or 10,
     Position = UDim2.fromOffset(0, SMALL and 19 or 22), Size = UDim2.new(1, 0, 0, 13), ZIndex = 6 })
 
-  local pill = mk("Frame", { BackgroundColor3 = ok and T.white or T.window, BackgroundTransparency = ok and 0 or 0.25,
-    BorderSizePixel = 0, Position = UDim2.fromOffset(pad - 2, pad - 2),
-    Size = UDim2.fromOffset(ok and 78 or (lobby and 82 or 64), 18), ZIndex = 6 }, card)
-  corner(pill, 9)
-  if ok then grad(pill, T.accentA, T.accentB, 0) else stroke(pill, T.white, 0.85, 1) end
-  local pic = icon(pill, ok and "check" or "lock", 10, ok and T.white or T.muted, ok and 0 or 0.2)
-  pic.Position = UDim2.fromOffset(7, 4); pic.ZIndex = 7
-  text(pill, { Text = ok and "AVAILABLE" or (lobby and "MATCH ONLY" or "LOCKED"), FontFace = font(W_BOLD), TextSize = 8,
-    TextColor3 = ok and T.white or T.muted, Position = UDim2.fromOffset(20, 0), Size = UDim2.new(1, -23, 1, 0), ZIndex = 7 })
+  if maint then
+    -- MAINTENANCE badge: amber dot + label (overrides AVAILABLE / LOCKED; the card can't launch).
+    local pill = mk("Frame", { BackgroundColor3 = T.window, BackgroundTransparency = 0.15, BorderSizePixel = 0,
+      Position = UDim2.fromOffset(pad - 2, pad - 2), Size = UDim2.fromOffset(96, 18), ZIndex = 6 }, card)
+    corner(pill, 9)
+    stroke(pill, T.warn, 0.45, 1)
+    local dot = mk("Frame", { BackgroundColor3 = T.warn, BorderSizePixel = 0, AnchorPoint = Vector2.new(0, 0.5),
+      Position = UDim2.new(0, 8, 0.5, 0), Size = UDim2.fromOffset(6, 6), ZIndex = 7 }, pill)
+    corner(dot, 3)
+    text(pill, { Text = "MAINTENANCE", FontFace = font(W_BOLD), TextSize = 8, TextColor3 = T.warn,
+      Position = UDim2.fromOffset(19, 0), Size = UDim2.new(1, -22, 1, 0), ZIndex = 7 })
+  else
+    local pill = mk("Frame", { BackgroundColor3 = ok and T.white or T.window, BackgroundTransparency = ok and 0 or 0.25,
+      BorderSizePixel = 0, Position = UDim2.fromOffset(pad - 2, pad - 2),
+      Size = UDim2.fromOffset(ok and 78 or (lobby and 82 or 64), 18), ZIndex = 6 }, card)
+    corner(pill, 9)
+    if ok then grad(pill, T.accentA, T.accentB, 0) else stroke(pill, T.white, 0.85, 1) end
+    local pic = icon(pill, ok and "check" or "lock", 10, ok and T.white or T.muted, ok and 0 or 0.2)
+    pic.Position = UDim2.fromOffset(7, 4); pic.ZIndex = 7
+    text(pill, { Text = ok and "AVAILABLE" or (lobby and "MATCH ONLY" or "LOCKED"), FontFace = font(W_BOLD), TextSize = 8,
+      TextColor3 = ok and T.white or T.muted, Position = UDim2.fromOffset(20, 0), Size = UDim2.new(1, -23, 1, 0), ZIndex = 7 })
+  end
 
   c.counterBox = mk("Frame", { BackgroundColor3 = T.black, BackgroundTransparency = 0.45, BorderSizePixel = 0,
     AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -(pad - 2), 0, pad - 2), Size = UDim2.fromOffset(34, 18), ZIndex = 6,
@@ -661,7 +688,14 @@ end
 local function refreshLaunch()
   local c = cards[centre]
   if not c then return end
-  if c.ok then
+  if c.maint then
+    launchText.Text = c.entry.name .. " is under maintenance"
+    launchText.TextColor3 = T.muted
+    launch.BackgroundTransparency = T.controlT
+    launchGrad.Enabled = false
+    launchStroke.Transparency = T.controlBorderT
+    launchIcon.Visible = false
+  elseif c.ok then
     launchText.Text = needsKey(c.entry) and ("Unlock " .. c.entry.name .. " with a key") or ("Launch " .. c.entry.name)
     launchText.TextColor3 = T.white
     launch.BackgroundTransparency = 0
@@ -767,9 +801,13 @@ end
 ---------------------------------------------------------------- launch
 local function tryLaunch(c)
   if busy or intro or not c then return end
-  if not c.ok then
-    setStatus(c.lobby and (c.entry.name .. " runs inside a match, not the lobby.")
-      or (c.entry.name .. " only runs in " .. c.entry.game .. "."), "bad", 3)
+  if c.maint or not c.ok then
+    if c.maint then
+      setStatus(c.entry.maintMsg or (c.entry.name .. " is under maintenance. Check back soon."), "bad", 4)
+    else
+      setStatus(c.lobby and (c.entry.name .. " runs inside a match, not the lobby.")
+        or (c.entry.name .. " only runs in " .. c.entry.game .. "."), "bad", 3)
+    end
     task.spawn(function()
       for _, dx in ipairs({ -8, 8, -5, 5, -2, 0 }) do
         if not c.root.Parent then return end

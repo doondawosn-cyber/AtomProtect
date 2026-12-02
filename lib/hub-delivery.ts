@@ -4,6 +4,7 @@
 // the exact same obfuscated carousel. Mirrors the stage0/stage1 VM cache pattern used by
 // the loader/probe routes.
 
+import { createHash } from "crypto";
 import { dbService, type HubRecord, type ScriptRecord } from "./store";
 import { generateHubUI } from "./hub-ui-generator";
 import { bundleModules, obfuscateLuauVM, verifyLuauBytecode } from "./obfuscator";
@@ -44,14 +45,24 @@ const HUB_UI_CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
  * is unavailable, e.g. on a non-Windows deploy) and caches the result per hub + loader config.
  */
 export async function getObfuscatedHubUI(baseUrl: string, hub: HubRecord): Promise<string> {
-  const cacheKey = `${baseUrl}:${hub.slug}:${hub.loader_config_id || "default"}:${hub.updated_at}`;
+  // Generating the carousel Lua is cheap; obfuscating it is the slow part. Keying the cache on
+  // a hash of the generated source means any member change (maintenance on/off, screenshots,
+  // order, key requirement) yields a new key on every server instance, so no instance keeps
+  // serving a stale carousel after an edit made through another one.
+  const scripts: ScriptRecord[] = await dbService.getHubScripts(hub.id);
+  const raw = generateHubUI(baseUrl, hub, scripts);
+  const digest = createHash("sha256").update(raw).digest("hex").slice(0, 16);
+  const cacheKey = `${baseUrl}:${hub.slug}:${hub.loader_config_id || "default"}:${digest}`;
   const cached = hubUiVmCache.get(cacheKey);
   if (cached && Date.now() - cached.cachedAt < HUB_UI_CACHE_TTL_MS) {
     return cached.payload;
   }
-
-  const scripts: ScriptRecord[] = await dbService.getHubScripts(hub.id);
-  const raw = generateHubUI(baseUrl, hub, scripts);
+  // Older variants for this hub + base URL are dead now; drop them so the map doesn't grow per
+  // edit. (Scoped to the base URL so www/apex hosts don't evict each other.)
+  const prefix = `${baseUrl}:${hub.slug}:`;
+  for (const key of hubUiVmCache.keys()) {
+    if (key.startsWith(prefix)) hubUiVmCache.delete(key);
+  }
 
   let payload: string;
   try {

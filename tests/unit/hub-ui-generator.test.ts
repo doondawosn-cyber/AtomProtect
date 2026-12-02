@@ -105,6 +105,25 @@ describe("generateHubUI", () => {
     expect(lua).toMatch(/slug = "rivals"[^\n]*free = true/);
   });
 
+  it("flags maintenance cards (greyed out, can't launch) and escapes the message", () => {
+    const withMaint = scripts.map((s) =>
+      s.slug === "rivals"
+        ? { ...s, is_maintenance: true, maintenance_message: 'Patching "Rivals"; back soon' }
+        : s
+    );
+    const lua = generateHubUI("https://example.com", hub, withMaint);
+    // Only the maintenance script carries the flag, with its message safely quoted.
+    expect(lua).toMatch(/slug = "rivals"[^\n]*maint = true[^\n]*maintMsg = "Patching \\"Rivals\\"; back soon"/);
+    expect(lua).not.toMatch(/slug = "aero"[^\n]*maint = true/);
+    // The card is greyed out, badged, and launching is refused before any auth/launch request.
+    expect(lua).toContain('Text = "MAINTENANCE"');
+    expect(lua).toContain("c.imgA.ImageColor3 = rgb(150, 150, 150)");
+    expect(lua).toMatch(/if c\.maint or not c\.ok then/);
+    expect(verifyLuauBytecode(lua).ok).toBe(true);
+    // No maintenance anywhere -> no flag emitted.
+    expect(generateHubUI("https://example.com", hub, scripts)).not.toContain("maint = true");
+  });
+
   it("gates the intro splash on hub.intro_enabled", () => {
     const withIntro = generateHubUI("https://example.com", hub, scripts);
     expect(withIntro).toContain("local intro = true");

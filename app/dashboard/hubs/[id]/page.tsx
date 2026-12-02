@@ -281,8 +281,37 @@ function MemberEditor({
   const [fetching, setFetching] = useState(false);
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  const [maint, setMaint] = useState(script.is_maintenance === true);
+  const [maintMsg, setMaintMsg] = useState(script.maintenance_message || "");
+  const [maintSaving, setMaintSaving] = useState(false);
+  const [maintNote, setMaintNote] = useState<string | null>(null);
 
-  const parseIds = (s: string) => s.split(/[,\s]+/).map((x) => Number(x.trim())).filter((n) => Number.isFinite(n) && n > 0);
+  // Saves immediately (no "Save binding" needed): flips the card in the in-game hub right away.
+  const saveMaintenance = async (on: boolean) => {
+    setMaintSaving(true);
+    setMaintNote(null);
+    try {
+      const res = await fetch(`/api/hubs/${hubId}/scripts`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "maintenance", script_id: script.id, on, message: maintMsg }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Couldn't change maintenance mode");
+      setMaint(on);
+      const updated = (data.scripts || []).find((x: HubScript) => x.id === script.id);
+      if (updated) onSaved(updated);
+      setMaintNote(on ? "Maintenance on. The card is greyed out and can't be launched." : "Maintenance off. The card is live again.");
+      setTimeout(() => setMaintNote(null), 3500);
+    } catch (err) {
+      setMaintNote(err instanceof Error ? err.message : "Couldn't change maintenance mode");
+    } finally {
+      setMaintSaving(false);
+    }
+  };
+  const maintMsgDirty = maint && maintMsg.trim() !== (script.maintenance_message || "").trim();
+
+  const parseIds =(s: string) => s.split(/[,\s]+/).map((x) => Number(x.trim())).filter((n) => Number.isFinite(n) && n > 0);
 
   const fetchGame = async () => {
     const first = parseIds(placeInput)[0];
@@ -341,13 +370,14 @@ function MemberEditor({
   };
 
   return (
-    <div className="rounded-lg border border-line bg-surface p-3">
+    <div className={`rounded-lg border bg-surface p-3 ${maint ? "border-warning/50" : "border-line"}`}>
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <Gamepad2 className="size-4 text-fg-subtle" />
             <span className="font-medium text-fg">{script.name}</span>
             <span className="font-data text-caption text-fg-subtle">#{index + 1}</span>
+            {maint && <Badge tone="warning" dot>Maintenance</Badge>}
             {override === "free" && <Badge>Keyless</Badge>}
             {override === "gated" && <Badge tone="success">Always gated</Badge>}
           </div>
@@ -357,6 +387,34 @@ function MemberEditor({
           <Button variant="ghost" size="xs" iconOnly disabled={index === total - 1} onClick={onMoveDown} aria-label="Move down"><ArrowDown /></Button>
           <Button variant="ghost" size="xs" iconOnly onClick={onRemove} aria-label="Remove" className="hover:bg-danger/10 hover:text-danger-text"><Trash2 /></Button>
         </div>
+      </div>
+
+      {/* Maintenance: instant switch, independent of "Save binding" */}
+      <div className={`mt-3 rounded-md border p-3 ${maint ? "border-warning/40 bg-warning/5" : "border-line"}`}>
+        <div className="flex flex-wrap items-end gap-4">
+          <Switch
+            checked={maint}
+            disabled={maintSaving}
+            onCheckedChange={(v) => { void saveMaintenance(v); }}
+            label="Maintenance mode"
+            description="Greys this card out in the hub and blocks launching it. Applies right away."
+          />
+          <Field label="Message players see (optional)" htmlFor={`maint-${script.id}`} className="min-w-56 flex-1">
+            <Input
+              id={`maint-${script.id}`}
+              value={maintMsg}
+              maxLength={200}
+              onChange={(e) => setMaintMsg(e.target.value)}
+              placeholder={`${script.name} is under maintenance. Check back soon.`}
+            />
+          </Field>
+          {maintMsgDirty && (
+            <Button variant="secondary" size="sm" onClick={() => { void saveMaintenance(true); }} disabled={maintSaving}>
+              {maintSaving ? <Spinner /> : <Save />} Update message
+            </Button>
+          )}
+        </div>
+        {maintNote && <p className="mt-2 text-caption text-fg-muted">{maintNote}</p>}
       </div>
 
       <div className="mt-3 grid gap-3 sm:grid-cols-2">

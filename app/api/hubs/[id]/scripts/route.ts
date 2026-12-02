@@ -61,6 +61,24 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
         freeroam_override: ["inherit", "free", "gated"].includes(body.freeroam_override) ? body.freeroam_override : undefined,
         hub_order: body.hub_order !== undefined ? Number(body.hub_order) : undefined,
       });
+    } else if (action === "maintenance") {
+      // Instant per-script maintenance switch. While on, the carousel greys the card out and
+      // the launch / verify routes refuse it.
+      const scriptId = String(body.script_id || "");
+      if (!memberIds.has(scriptId)) {
+        return NextResponse.json({ error: "Script is not part of this hub." }, { status: 404 });
+      }
+      const on = body.on === true;
+      const message =
+        typeof body.message === "string" && body.message.trim() ? body.message.trim().slice(0, 200) : null;
+      await dbService.setScriptGameBinding(scriptId, {
+        is_maintenance: on,
+        ...(body.message !== undefined ? { maintenance_message: message } : {}),
+      });
+      void dbService.audit(on ? "hubs.maintenance_on" : "hubs.maintenance_off", {
+        target: hub.id,
+        details: { script_id: scriptId },
+      });
     } else if (action === "reorder") {
       const orderArr: { id: string; hub_order: number }[] = Array.isArray(body.order) ? body.order : [];
       for (const o of orderArr) {

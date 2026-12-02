@@ -1502,10 +1502,14 @@ export const dbService = {
       match_only?: boolean;
       freeroam_override?: "inherit" | "free" | "gated";
       hub_order?: number;
+      is_maintenance?: boolean;
+      maintenance_message?: string | null;
     }
   ): Promise<void> {
     if (!scriptId) return;
     const patch: Record<string, unknown> = {};
+    if (binding.is_maintenance !== undefined) patch.is_maintenance = binding.is_maintenance === true;
+    if (binding.maintenance_message !== undefined) patch.maintenance_message = binding.maintenance_message;
     if (binding.game_name !== undefined) patch.game_name = binding.game_name;
     if (binding.place_ids !== undefined) patch.place_ids = binding.place_ids;
     if (binding.lobby_place_ids !== undefined) patch.lobby_place_ids = binding.lobby_place_ids;
