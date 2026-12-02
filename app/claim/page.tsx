@@ -988,6 +988,19 @@ export default function ClaimKeyPage() {
   const allCheckpointsDone =
     checkpoints.length > 0 && checkpoints.every((cp) => completedCpIds.includes(cp.id));
 
+  // Discord mode: once the player is signed in AND a verified member, claim the key for them
+  // automatically (one shot) — no "Generate" button press. Mirrors "verify -> callback -> key".
+  const autoClaimedRef = useRef(false);
+  useEffect(() => {
+    if (claimMethod !== "discord_oauth") return;
+    if (step === "claimed" || loading || autoClaimedRef.current) return;
+    if (!discordMe?.signed_in || discordMe.status !== "verified") return;
+    if (!scriptSlug) return; // need a target script first
+    autoClaimedRef.current = true;
+    handleClaimKey();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [claimMethod, discordMe, scriptSlug, step, loading]);
+
   // Claim key handler (validates claim_token with server)
   const handleClaimKey = async () => {
     if (!scriptSlug && availableScripts.length > 0) {
