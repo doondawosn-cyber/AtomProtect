@@ -87,13 +87,42 @@ function panelColor(hex) {
   return m ? parseInt(m[1], 16) : 0x5865f2;
 }
 
+// Features are stored one per line. A line starting with "# " opens a group
+// (a menu tab, e.g. "# Combat"); the lines after it belong to that group.
+const MAX_FEATURE_LINES = 300;
+const FEATURES_INPUT_MAX = 4000; // Discord's limit for a modal text input
+
 function parseFeatures(raw) {
   return String(raw || "")
     .split(/\r?\n/)
-    .map((f) => f.replace(/^[-*•\s]+/, "").trim())
-    .filter(Boolean)
-    .slice(0, 25)
-    .map((f) => f.slice(0, 200));
+    .map((f) => {
+      const t = f.trim();
+      if (/^#\s*\S/.test(t)) return `# ${t.replace(/^#\s*/, "")}`.slice(0, 100);
+      return t.replace(/^[-*•\s]+/, "").trim().slice(0, 200);
+    })
+    .filter((f) => f && f !== "#")
+    .slice(0, MAX_FEATURE_LINES);
+}
+
+const isGroupLine = (f) => f.startsWith("# ");
+const featureCount = (features) => (features || []).filter((f) => !isGroupLine(f)).length;
+
+function featureGroups(features) {
+  const groups = [];
+  let cur = null;
+  for (const f of features || []) {
+    if (isGroupLine(f)) {
+      cur = { name: f.slice(2).trim(), items: [] };
+      groups.push(cur);
+    } else {
+      if (!cur) {
+        cur = { name: "Features", items: [] };
+        groups.push(cur);
+      }
+      cur.items.push(f);
+    }
+  }
+  return groups.filter((g) => g.items.length);
 }
 
 // The public overview: title/intro + one field per script + a button per script.
@@ -108,11 +137,9 @@ function buildPanelOverview(panel, { withEditorBack = false } = {}) {
   embed.setDescription(desc ? desc.slice(0, 4096) : null);
 
   for (const s of panel.scripts.slice(0, MAX_SCRIPTS)) {
-    embed.addFields({
-      name: `${s.emoji ? s.emoji + " " : ""}${s.name}`.slice(0, 256),
-      value: (s.desc || "—").slice(0, 1024),
-      inline: true,
-    });
+    const n = featureCount(s.features);
+    const value = [s.desc, n ? `${n} features` : ""].filter(Boolean).join("\n") || "-";
+    embed.addFields({ name: s.name.slice(0, 256), value: value.slice(0, 1024), inline: true });
   }
 
   const maxButtons = withEditorBack ? 20 : 25;
@@ -123,16 +150,9 @@ function buildPanelOverview(panel, { withEditorBack = false } = {}) {
       rows.push(row);
       row = new ActionRowBuilder();
     }
-    const btn = new ButtonBuilder()
-      .setCustomId(`sv:${s.id}`)
-      .setLabel(s.name.slice(0, 80))
-      .setStyle(ButtonStyle.Secondary);
-    if (s.emoji) {
-      try {
-        btn.setEmoji(s.emoji);
-      } catch {}
-    }
-    row.addComponents(btn);
+    row.addComponents(
+      new ButtonBuilder().setCustomId(`sv:${s.id}`).setLabel(s.name.slice(0, 80)).setStyle(ButtonStyle.Secondary)
+    );
   });
   if (row.components.length) rows.push(row);
   if (withEditorBack) {
@@ -149,13 +169,45 @@ function buildPanelOverview(panel, { withEditorBack = false } = {}) {
 function buildScriptFeatures(panel, id) {
   const s = panel.scripts.find((x) => x.id === id);
   if (!s) return buildPanelOverview(panel);
-  const embed = new EmbedBuilder()
-    .setTitle(`${s.emoji ? s.emoji + " " : ""}${s.name}`.slice(0, 256))
-    .setColor(panelColor(panel.header.color));
-  let d = s.desc ? `${s.desc}\n\n` : "";
-  d += "**Features**\n";
-  d += s.features && s.features.length ? s.features.map((f) => `• ${f}`).join("\n") : "_No features listed yet._";
-  embed.setDescription(d.slice(0, 4096));
+  const title = s.name.slice(0, 256);
+  const embed = new EmbedBuilder().setTitle(title).setColor(panelColor(panel.header.color));
+  const total = featureCount(s.features);
+  const desc = ((s.desc ? `${s.desc}\n\n` : "") + (total ? `**${total} features**` : "_No features listed yet._")).slice(0, 4096);
+  embed.setDescription(desc);
+
+  // One field per group, split into continuation fields at Discord's 1024-char
+  // field limit, while staying under 25 fields and 6000 chars for the whole embed.
+  const SEP = " · ";
+  const fields = [];
+  for (const g of featureGroups(s.features)) {
+    let chunk = [];
+    let first = true;
+    const flush = () => {
+      if (!chunk.length) return;
+      const name = (first ? `${g.name} (${g.items.length})` : `${g.name} (cont.)`).slice(0, 256);
+      fields.push({ name, value: chunk.join(SEP) });
+      first = false;
+      chunk = [];
+    };
+    for (const item of g.items) {
+      if (chunk.length && (chunk.join(SEP) + SEP + item).length > 1024) flush();
+      chunk.push(item.slice(0, 1024));
+    }
+    flush();
+  }
+  let budget = 6000 - title.length - desc.length - 40; // reserve room for a "+N more" note
+  let shown = 0;
+  let shownItems = 0;
+  for (const f of fields) {
+    if (shown >= 24 || f.name.length + f.value.length > budget) break;
+    embed.addFields(f);
+    budget -= f.name.length + f.value.length;
+    shownItems += f.value.split(SEP).length;
+    shown++;
+  }
+  if (shown < fields.length) {
+    embed.addFields({ name: "More", value: `+${Math.max(0, total - shownItems)} more` });
+  }
   const back = new ActionRowBuilder().addComponents(
     new ButtonBuilder().setCustomId("svback").setLabel("Back to all scripts").setStyle(ButtonStyle.Secondary)
   );
@@ -176,7 +228,7 @@ function buildPanelEditor(panel) {
     embed.addFields({
       name: "Current scripts",
       value: panel.scripts
-        .map((s, i) => `${i + 1}. **${s.name}** — ${(s.features || []).length} feature(s)`)
+        .map((s, i) => `${i + 1}. **${s.name}** - ${featureCount(s.features)} feature(s)`)
         .join("\n")
         .slice(0, 1024),
     });
@@ -213,27 +265,29 @@ function buildScriptModal(customId, script) {
     .setRequired(false);
   const features = new TextInputBuilder()
     .setCustomId("features")
-    .setLabel("Features (one per line)")
+    .setLabel("Features: one per line, '# Tab' = group")
     .setStyle(TextInputStyle.Paragraph)
-    .setMaxLength(2000)
-    .setRequired(false);
-  const emoji = new TextInputBuilder()
-    .setCustomId("emoji")
-    .setLabel("Emoji (optional, e.g. 🎯)")
-    .setStyle(TextInputStyle.Short)
-    .setMaxLength(40)
+    .setMaxLength(FEATURES_INPUT_MAX)
     .setRequired(false);
   if (script) {
     name.setValue(script.name || "");
     if (script.desc) desc.setValue(script.desc);
-    if (script.features && script.features.length) features.setValue(script.features.join("\n"));
-    if (script.emoji) emoji.setValue(script.emoji);
+    const text = (script.features || []).join("\n");
+    if (text.length <= FEATURES_INPUT_MAX) {
+      if (text) features.setValue(text);
+    } else {
+      // Too long for a Discord text box: leave it empty; the submit handler keeps
+      // the current list when this field comes back blank (see ":keep" below).
+      features.setPlaceholder(
+        `Too long to edit here (${featureCount(script.features)} features). Leave blank to keep it.`.slice(0, 100)
+      );
+      modal.setCustomId(`${customId}:keep`);
+    }
   }
   modal.addComponents(
     new ActionRowBuilder().addComponents(name),
     new ActionRowBuilder().addComponents(desc),
-    new ActionRowBuilder().addComponents(features),
-    new ActionRowBuilder().addComponents(emoji)
+    new ActionRowBuilder().addComponents(features)
   );
   return modal;
 }
@@ -1370,7 +1424,6 @@ client.on("interactionCreate", async (interaction) => {
       name: name.slice(0, 80),
       desc: interaction.fields.getTextInputValue("desc").trim().slice(0, 300),
       features: parseFeatures(interaction.fields.getTextInputValue("features")),
-      emoji: interaction.fields.getTextInputValue("emoji").trim().slice(0, 40),
     });
     savePanel(panel);
     return interaction.update(buildPanelEditor(panel));
@@ -1409,8 +1462,10 @@ client.on("interactionCreate", async (interaction) => {
     if (!name) return interaction.reply({ content: "A script name is required.", flags: MessageFlags.Ephemeral });
     s.name = name.slice(0, 80);
     s.desc = interaction.fields.getTextInputValue("desc").trim().slice(0, 300);
-    s.features = parseFeatures(interaction.fields.getTextInputValue("features"));
-    s.emoji = interaction.fields.getTextInputValue("emoji").trim().slice(0, 40);
+    const rawFeatures = interaction.fields.getTextInputValue("features");
+    const keepIfBlank = interaction.customId.endsWith(":keep");
+    if (!(keepIfBlank && !rawFeatures.trim())) s.features = parseFeatures(rawFeatures);
+    delete s.emoji;
     savePanel(panel);
     return interaction.update(buildPanelEditor(panel));
   }
