@@ -153,9 +153,11 @@ export default function KeysPage() {
   };
   const standaloneScripts = scripts.filter((s) => !s.hub_id);
 
+  // Keys are per script, including each game inside a hub (a hub has no key of its own), so
+  // hub games are listed grouped under their hub.
   const renderScopeOptions = (withSlug: boolean) => (
     <>
-      <option value="all">Universal (all scripts + hubs)</option>
+      <option value="all">Universal (every script)</option>
       {standaloneScripts.length > 0 && (
         <optgroup label="Scripts">
           {standaloneScripts.map((s) => (
@@ -165,15 +167,19 @@ export default function KeysPage() {
           ))}
         </optgroup>
       )}
-      {hubs.length > 0 && (
-        <optgroup label="Hubs (one key unlocks every script in the hub)">
-          {hubs.map((h) => (
-            <option key={h.id} value={h.id}>
-              {withSlug ? `${h.name} (${h.slug})` : h.name}
-            </option>
-          ))}
-        </optgroup>
-      )}
+      {hubs.map((h) => {
+        const games = scripts.filter((s) => s.hub_id === h.id);
+        if (games.length === 0) return null;
+        return (
+          <optgroup key={h.id} label={`${h.name} hub`}>
+            {games.map((s) => (
+              <option key={s.id} value={s.id}>
+                {withSlug ? `${s.name} (${s.slug})` : s.name}
+              </option>
+            ))}
+          </optgroup>
+        );
+      })}
     </>
   );
 
