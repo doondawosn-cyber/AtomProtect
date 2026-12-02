@@ -80,3 +80,6 @@ mobile/android/.gradle/
 mobile/android/build/
 mobile/android/app/build/
 *.apk
+
+# discord bot runtime logs
+discord-bot/*.log

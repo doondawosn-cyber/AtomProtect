@@ -274,8 +274,40 @@ export default function ClaimKeyPage() {
 
   const [claimMethod, setClaimMethod] = useState<"checkpoints" | "discord_oauth">("checkpoints");
   const [discordInvite, setDiscordInvite] = useState("https://discord.gg/NdrTc27GxT");
-  const [discordJoined, setDiscordJoined] = useState(false);
-  const [discordUsername, setDiscordUsername] = useState("");
+  // "Login with Discord" claim mode: who is signed in, and are they a verified member?
+  const [discordMe, setDiscordMe] = useState<{
+    available: boolean;
+    signed_in: boolean;
+    tag?: string;
+    status?: "verified" | "not_member" | "not_verified" | "error";
+  } | null>(null);
+  const [discordChecking, setDiscordChecking] = useState(false);
+
+  const refreshDiscordMe = async () => {
+    setDiscordChecking(true);
+    try {
+      const r = await fetch("/api/claim/discord/me", { cache: "no-store" });
+      setDiscordMe(await r.json());
+    } catch {
+      setDiscordMe(null);
+    } finally {
+      setDiscordChecking(false);
+    }
+  };
+
+  const signOutDiscord = async () => {
+    try {
+      await fetch("/api/claim/discord/me", { method: "DELETE" });
+    } catch {}
+    setDiscordMe((m) => (m ? { available: m.available, signed_in: false } : m));
+  };
+
+  const discordStartUrl = () => {
+    const q = new URLSearchParams();
+    if (scriptSlug) q.set("script", scriptSlug);
+    if (claimId) q.set("hwid", claimId);
+    return `/api/claim/discord/start?${q.toString()}`;
+  };
 
   const handleResetIp = async () => {
     if (!claimedKey) return;
@@ -416,6 +448,25 @@ export default function ClaimKeyPage() {
 
     setScriptSlug(slug);
     setClaimId(cid);
+
+    // Back from the Discord OAuth screen: explain any problem, then drop the param.
+    const dc = params.get("discord");
+    if (dc) {
+      const msgs: Record<string, string> = {
+        not_member: "You're signed in, but you haven't joined our Discord server yet. Join it, then press Re-check.",
+        not_verified: "You're in the server but not verified yet. Press Verify in the verification channel, then press Re-check.",
+        cancelled: "Discord sign-in was cancelled.",
+        expired: "That Discord sign-in link expired. Please try again.",
+        failed: "Discord sign-in failed. Please try again.",
+        error: "Couldn't reach Discord to check your membership. Please try again in a minute.",
+        unavailable: "Discord sign-in isn't set up yet. Please contact the administrator.",
+      };
+      if (msgs[dc]) setError(msgs[dc]);
+      const clean = new URL(window.location.href);
+      clean.searchParams.delete("discord");
+      window.history.replaceState({}, document.title, clean.toString());
+    }
+    refreshDiscordMe();
 
     checkAlreadyClaimed(slug);
 
@@ -944,8 +995,8 @@ export default function ClaimKeyPage() {
       return;
     }
 
-    if (claimMethod === "discord_oauth" && !discordUsername.trim()) {
-      setError("Please enter your Discord username to claim your license key.");
+    if (claimMethod === "discord_oauth" && !discordMe?.signed_in) {
+      setError("Please sign in with Discord to claim your license key.");
       return;
     }
 
@@ -958,9 +1009,7 @@ export default function ClaimKeyPage() {
     setError(null);
 
     try {
-      const sanitizedTag = discordUsername.trim();
-      const sanitizedId = sanitizedTag.toLowerCase().replace(/[^a-z0-9_]/g, "") || "discord_user";
-
+      // Discord mode: identity comes from the server's signed OAuth cookie, not from this body.
       const res = await fetch("/api/claim", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -970,14 +1019,14 @@ export default function ClaimKeyPage() {
           hwid: claimId,
           session_id: sessionId,
           claim_token: claimToken,
-          discord_user:
-            claimMethod === "discord_oauth"
-              ? { id: sanitizedId, tag: sanitizedTag }
-              : null,
         }),
       });
 
       const data = await res.json();
+
+      if (data.discord_required || data.discord_status) {
+        refreshDiscordMe();
+      }
 
       if (data.locked_out) {
         setIsLockedOut(true);
@@ -1134,7 +1183,9 @@ export default function ClaimKeyPage() {
                 <div>
                   <h1 className="text-title font-semibold text-fg">License key gateway</h1>
                   <p className="text-body-sm text-fg-muted">
-                    Complete the checkpoint tasks below to get your key.
+                    {claimMethod === "discord_oauth"
+                      ? "Join and verify in our Discord, then sign in to get your key."
+                      : "Complete the checkpoint tasks below to get your key."}
                   </p>
                 </div>
               </div>
@@ -1273,49 +1324,111 @@ export default function ClaimKeyPage() {
                 ) : null}
 
                 {claimMethod === "discord_oauth" ? (
-                  <Card variant="inset" className="space-y-3 p-4">
-                    <div className="flex items-center justify-between gap-2 text-body-sm font-semibold text-fg">
-                      <span>Step 1: Join the Discord community</span>
-                      {discordJoined ? (
+                  (() => {
+                    const signedIn = Boolean(discordMe?.signed_in);
+                    const st = discordMe?.status;
+                    const joined = signedIn && (st === "verified" || st === "not_verified");
+                    const verified = signedIn && st === "verified";
+                    const stepBadge = (done: boolean, known: boolean) =>
+                      done ? (
                         <Badge tone="success">
                           <CheckCircle2 className="size-3" />
                           Done
                         </Badge>
-                      ) : (
+                      ) : known ? (
                         <Badge tone="warning">Required</Badge>
-                      )}
-                    </div>
-                    <p className="text-body-sm text-fg-muted">
-                      Active membership in our Discord server is required to claim a key.
-                    </p>
-                    <a
-                      href={discordInvite}
-                      target="_blank"
-                      rel="noreferrer"
-                      onClick={() => setDiscordJoined(true)}
-                      className={buttonClasses({
-                        variant: "primary",
-                        size: "lg",
-                        className: "w-full bg-[#5865F2] text-white hover:bg-[#4752C4] active:bg-[#4752C4]",
-                      })}
-                    >
-                      <span>Join Discord server</span>
-                      <ExternalLink />
-                    </a>
+                      ) : (
+                        <Badge>To do</Badge>
+                      );
+                    return (
+                      <Card variant="inset" className="space-y-4 p-4">
+                        {discordMe && !discordMe.available && (
+                          <Alert tone="warning" icon={<AlertCircle />}>
+                            Discord sign-in isn&apos;t set up yet. Please check back soon.
+                          </Alert>
+                        )}
 
-                    <div className="border-t border-line pt-3">
-                      <Field label="Step 2: Enter your Discord username" htmlFor="claim-discord-username">
-                        <Input
-                          id="claim-discord-username"
-                          type="text"
-                          mono
-                          value={discordUsername}
-                          onChange={(e) => setDiscordUsername(e.target.value)}
-                          placeholder="e.g. revile"
-                        />
-                      </Field>
-                    </div>
-                  </Card>
+                        <div className="space-y-2">
+                          <div className="flex items-center justify-between gap-2 text-body-sm font-semibold text-fg">
+                            <span>Step 1: Join our Discord server</span>
+                            {stepBadge(joined, signedIn)}
+                          </div>
+                          <a
+                            href={discordInvite}
+                            target="_blank"
+                            rel="noreferrer"
+                            className={buttonClasses({
+                              variant: "secondary",
+                              size: "md",
+                              className: "w-full",
+                            })}
+                          >
+                            <span>Join Discord server</span>
+                            <ExternalLink />
+                          </a>
+                        </div>
+
+                        <div className="space-y-1 border-t border-line pt-3">
+                          <div className="flex items-center justify-between gap-2 text-body-sm font-semibold text-fg">
+                            <span>Step 2: Verify in the server</span>
+                            {stepBadge(verified, signedIn && joined)}
+                          </div>
+                          <p className="text-body-sm text-fg-muted">
+                            Open the verification channel and press <strong className="text-fg">Verify</strong>.
+                          </p>
+                        </div>
+
+                        <div className="space-y-2 border-t border-line pt-3">
+                          <div className="flex items-center justify-between gap-2 text-body-sm font-semibold text-fg">
+                            <span>Step 3: Sign in with Discord</span>
+                            {stepBadge(signedIn, false)}
+                          </div>
+                          {signedIn ? (
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate text-body-sm text-fg-muted">
+                                Signed in as <strong className="text-fg">{discordMe?.tag}</strong>
+                              </span>
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                <Button
+                                  variant="secondary"
+                                  size="xs"
+                                  onClick={refreshDiscordMe}
+                                  disabled={discordChecking}
+                                >
+                                  <RefreshCw className={discordChecking ? "animate-spin motion-reduce:animate-none" : undefined} />
+                                  <span>Re-check</span>
+                                </Button>
+                                <Button variant="ghost" size="xs" onClick={signOutDiscord}>
+                                  Switch account
+                                </Button>
+                              </div>
+                            </div>
+                          ) : (
+                            <a
+                              href={discordStartUrl()}
+                              aria-disabled={discordMe ? !discordMe.available : false}
+                              className={buttonClasses({
+                                variant: "primary",
+                                size: "lg",
+                                className: cn(
+                                  "w-full bg-[#5865F2] text-white hover:bg-[#4752C4] active:bg-[#4752C4]",
+                                  discordMe && !discordMe.available && "pointer-events-none opacity-50",
+                                ),
+                              })}
+                            >
+                              <span>Continue with Discord</span>
+                              <ArrowRight />
+                            </a>
+                          )}
+                          {signedIn && st === "error" && (
+                            <p className="text-caption text-fg-subtle">
+                              Couldn&apos;t reach Discord just now. Press Re-check in a moment.
+                            </p>
+                          )}
+                        </div>
+                      </Card>
+                    );
+                  })()
                 ) : (
                   /* Checkpoints List */
                   <div className="space-y-2">
@@ -1521,7 +1634,7 @@ export default function ClaimKeyPage() {
                     variant="primary"
                     size="lg"
                     onClick={handleClaimKey}
-                    disabled={loading || !discordJoined || !discordUsername.trim()}
+                    disabled={loading || !discordMe?.signed_in || discordMe?.status !== "verified"}
                     className="w-full"
                   >
                     {loading ? (

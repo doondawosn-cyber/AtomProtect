@@ -4,7 +4,7 @@ import { dbService, isStaffReviewKey, HWID_RE, HWID_RESET_COOLDOWN_HOURS, normal
 import { bundleModularScript } from "@/lib/module-bundler";
 import { obfuscateLuauVM, bundleModules } from "@/lib/obfuscator";
 import { wrapPolymorphicLuau } from "@/lib/polymorphic";
-import { getObfuscatedHubUI } from "@/lib/hub-delivery";
+import { getObfuscatedHubUI, getHubScriptPayload } from "@/lib/hub-delivery";
 import { syncScriptFromGitHub } from "@/lib/github-sync";
 import { sendExecutionWebhook } from "@/lib/discord-webhook";
 import { getClientIp, normalizeIp, getClientGeo } from "@/lib/ip";
@@ -695,7 +695,11 @@ export async function POST(req: NextRequest) {
         key_label: keyRecord.notes || "Staff Review Key",
       });
 
-      let rawPayload: string = hub ? await getObfuscatedHubUI(baseUrl, hub) : (await dbService.getProtectedPayload(script.slug)) || "";
+      let rawPayload: string = hub
+        ? await getObfuscatedHubUI(baseUrl, hub)
+        : script.hub_id
+        ? (await getHubScriptPayload(script)) || ""
+        : (await dbService.getProtectedPayload(script.slug)) || "";
       if (!rawPayload) {
         const bundled = bundleModularScript({
           entryFile: script.entry_file || "init.lua",
@@ -846,9 +850,14 @@ export async function POST(req: NextRequest) {
     // For a hub-scoped verify, the "payload" is the obfuscated hub carousel (built + cached by
     // hub-delivery); the loader decrypts and runs it exactly like a single-script payload, and
     // the carousel then makes its own authenticated /launch calls per card.
+    // A key verified for a single hub member script delivers ONLY that script's payload
+    // (self-contained bundle; hub members can't use module streaming).
     let rawPayload: string;
+    const memberPayload = !hub && script.hub_id ? await getHubScriptPayload(script) : null;
     if (hub) {
       rawPayload = await getObfuscatedHubUI(baseUrl, hub);
+    } else if (memberPayload) {
+      rawPayload = memberPayload;
     } else {
       rawPayload = (await dbService.getProtectedPayload(script.slug)) || "";
       if (!rawPayload) {

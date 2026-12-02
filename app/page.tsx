@@ -1,7 +1,7 @@
 // app/page.tsx
 import Link from "next/link";
 import Navbar from "@/components/Navbar";
-import { Key, ShieldCheck, Cpu, Lock, Terminal, ChevronRight, ExternalLink, FileCode, Activity, Check } from "lucide-react";
+import { Key, ShieldCheck, Cpu, Lock, Terminal, ChevronRight, ExternalLink, FileCode, Activity, Check, Layers } from "lucide-react";
 import { dbService } from "@/lib/store";
 import ClaimScriptModal, { ScriptSummary } from "@/components/ClaimScriptModal";
 import InteractiveTelemetryDemo from "@/components/InteractiveTelemetryDemo";
@@ -38,21 +38,36 @@ const FEATURES = [
 ] as const;
 
 export default async function HomePage() {
-  const [settings, allScripts] = await Promise.all([
+  const [settings, allScripts, allHubs] = await Promise.all([
     dbService.getSettings(),
     // Metadata only: the public landing page must never pull every script's multi-MB payload columns.
     dbService.getScriptsLite(),
+    dbService.getHubs().catch(() => []),
   ]);
 
-  const activeScripts: ScriptSummary[] = (allScripts || [])
-    .filter((s) => s.is_active !== false)
-    .map((s) => ({
-      id: s.id,
-      name: s.name,
-      slug: s.slug,
-      use_auth: s.use_auth !== false,
-      watermark_text: s.watermark_text,
-    }));
+  const liveScripts = (allScripts || []).filter((s) => s.is_active !== false);
+
+  // Every active script (hub members included) stays claimable from the claim picker / navbar.
+  const activeScripts: ScriptSummary[] = liveScripts.map((s) => ({
+    id: s.id,
+    name: s.name,
+    slug: s.slug,
+    use_auth: s.use_auth !== false,
+    watermark_text: s.watermark_text,
+  }));
+
+  // The scripts grid shows each hub as ONE card (its games live on /hubs/<slug>), plus the
+  // standalone scripts, so a big hub doesn't flood the homepage.
+  const hubs = (allHubs || [])
+    .filter((h) => h.is_active !== false)
+    .map((h) => ({ ...h, count: liveScripts.filter((s) => s.hub_id === h.id).length }))
+    .filter((h) => h.count > 0);
+  const hubIds = new Set(hubs.map((h) => h.id));
+  const standaloneScripts = activeScripts.filter((s) => {
+    const rec = liveScripts.find((r) => r.id === s.id);
+    return !rec?.hub_id || !hubIds.has(rec.hub_id);
+  });
+  const gridCount = hubs.length + standaloneScripts.length;
 
   const discordUrl =
     settings.discord_invite_url &&
@@ -130,19 +145,57 @@ export default async function HomePage() {
       </section>
 
       {/* Scripts */}
-      {activeScripts.length > 0 && (
+      {gridCount > 0 && (
         <section id="scripts" className="w-full scroll-mt-16 border-t border-line">
           <div className="mx-auto max-w-5xl px-4 py-16 sm:px-6">
             <div className="mb-6 flex flex-col justify-between gap-2 sm:flex-row sm:items-end">
               <div className="flex items-center gap-2.5">
                 <h2 className="text-heading font-semibold text-fg">Protected scripts</h2>
-                <Badge mono>{activeScripts.length}</Badge>
+                <Badge mono>{gridCount}</Badge>
               </div>
-              <p className="text-body-sm text-fg-subtle">Pick a script to claim a key for it.</p>
+              <p className="text-body-sm text-fg-subtle">Pick a script or hub to claim a key.</p>
             </div>
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              {activeScripts.map((s) => (
+              {hubs.map((h) => (
+                <Link
+                  key={h.id}
+                  href={`/hubs/${encodeURIComponent(h.slug)}`}
+                  className={cn("group block rounded-lg", focusRing)}
+                >
+                  <Card className="flex h-full flex-col transition-colors group-hover:border-line-strong">
+                    <div className="flex-1 space-y-2.5 p-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="flex min-w-0 items-center gap-2 text-title font-semibold text-fg">
+                          <Layers className="size-4 shrink-0 text-accent-text" />
+                          <span className="truncate">{h.name}</span>
+                        </h3>
+                        <Badge tone="accent">
+                          {h.count} {h.count === 1 ? "game" : "games"}
+                        </Badge>
+                      </div>
+
+                      <p className="text-body-sm text-fg-muted">
+                        One loadstring for every supported game. Each game needs its own key.
+                      </p>
+
+                      <div className="flex items-center justify-between gap-2 rounded-md border border-line-subtle bg-canvas px-2.5 py-2 font-data text-caption text-fg-muted">
+                        <span className="truncate">loadstring(game:HttpGet(&quot;.../api/hub/{h.slug}&quot;))()</span>
+                        <span className="shrink-0 text-fg-subtle">hub</span>
+                      </div>
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 border-t border-line px-4 py-2.5">
+                      <span className="truncate text-caption text-fg-subtle">{h.brand_name || "AtomProtect"}</span>
+                      <span className={buttonClasses({ variant: "secondary", size: "sm" })}>
+                        <span>View games</span>
+                        <ChevronRight />
+                      </span>
+                    </div>
+                  </Card>
+                </Link>
+              ))}
+              {standaloneScripts.map((s) => (
                 <Card key={s.id} className="flex flex-col">
                   <div className="flex-1 space-y-2.5 p-4">
                     <div className="flex items-center justify-between gap-2">

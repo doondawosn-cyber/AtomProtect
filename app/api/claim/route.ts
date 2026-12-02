@@ -5,6 +5,7 @@ import { getClientIp } from "@/lib/ip";
 import { antiBypassService, createSignedToken, verifySignedToken } from "@/lib/anti-bypass";
 import { HWID_RE, HWID_RESET_COOLDOWN_HOURS, normalizeHwid } from "@/lib/store";
 import { adminAlert } from "@/lib/alerts";
+import { checkMembership, discordConfigured, readIdentity } from "@/lib/discord-oauth";
 
 // Per-key proof-of-ownership cookie so the full key is only re-shown to the browser that claimed it.
 function claimCookieName(keyId: string): string {
@@ -72,8 +73,16 @@ export async function GET(req: NextRequest) {
       if (script) targetScriptId = script.id;
     }
 
-    const existingKey = await dbService.getActiveKeyForIp(ip, targetScriptId);
     const settings = await dbService.getSettings();
+    // Discord mode: the signed-in Discord account (from our OAuth cookie) owns its keys, so it
+    // sees its own key in full. Otherwise fall back to the IP lookup + claim-proof cookie.
+    const discordWho = settings.claim_method === "discord_oauth" ? readIdentity(req) : null;
+    const existingKey =
+      discordWho && targetScriptId
+        ? await dbService.getActiveKeyForDiscord(discordWho.id, targetScriptId)
+        : discordWho
+        ? null
+        : await dbService.getActiveKeyForIp(ip, targetScriptId);
 
     if (existingKey) {
       // SECURITY: this used to hand the full license key to ANYONE on the claimant's IP (shared
@@ -81,7 +90,9 @@ export async function GET(req: NextRequest) {
       // claimed it (signed cookie set at claim time); everyone else gets a masked key.
       const proof = req.cookies.get(claimCookieName(existingKey.id))?.value;
       const verified = proof ? verifySignedToken<{ t: string; kid: string }>(proof) : null;
-      const isOwner = Boolean(verified?.valid && verified.payload?.t === "ck" && verified.payload.kid === existingKey.id);
+      const isOwner =
+        Boolean(discordWho) ||
+        Boolean(verified?.valid && verified.payload?.t === "ck" && verified.payload.kid === existingKey.id);
 
       const base = {
         already_claimed: true,
@@ -231,18 +242,50 @@ export async function POST(req: NextRequest) {
     }
 
     // 4. Validate claim method
+    let discordIdentity: { id: string; tag: string } | null = null;
     if (settings.claim_method === "discord_oauth") {
-      // SECURITY: this mode never verified anything — `discord_user` is whatever JSON the client
-      // posts (the claim page just sends the username a visitor typed in), so anyone could claim
-      // unlimited keys with `{"discord_user":{"id":"1"}}` and skip the checkpoints entirely.
-      // Refuse until real server-side Discord OAuth (token exchange + guild membership check) exists.
-      return NextResponse.json(
-        {
-          error:
-            "Discord claiming is currently unavailable. Please use the checkpoint claim method or contact the administrator.",
-        },
-        { status: 501 }
-      );
+      // Identity comes ONLY from the signed cookie set by our own OAuth callback (client-posted
+      // `discord_user` is ignored), and membership + the verified role are re-checked live with
+      // the bot right before a key is handed out.
+      if (!discordConfigured()) {
+        return NextResponse.json(
+          { error: "Discord claiming isn't set up yet. Please contact the administrator." },
+          { status: 503 }
+        );
+      }
+      const who = readIdentity(req);
+      if (!who) {
+        return NextResponse.json(
+          { error: "Sign in with Discord first.", discord_required: true },
+          { status: 401 }
+        );
+      }
+      const membership = await checkMembership(who.id);
+      if (membership === "not_member") {
+        return NextResponse.json(
+          { error: "Join our Discord server first, then try again.", discord_status: membership },
+          { status: 403 }
+        );
+      }
+      if (membership === "not_verified") {
+        return NextResponse.json(
+          {
+            error: "Verify in our Discord server first (press Verify in the verification channel), then try again.",
+            discord_status: membership,
+          },
+          { status: 403 }
+        );
+      }
+      if (membership !== "verified") {
+        return NextResponse.json(
+          { error: "Couldn't reach Discord to check your membership. Please try again in a minute." },
+          { status: 502 }
+        );
+      }
+      if (!targetScriptId) {
+        return NextResponse.json({ error: "Please select a script first." }, { status: 400 });
+      }
+      discordIdentity = who;
     } else {
       // Enforce strict Anti-Bypass checkpoint verification token
       const { session_id, claim_token } = body;
@@ -322,8 +365,10 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // 5. Enforce 1 key per user / IP: Check if an active unexpired key is already bound to this IP
-    const existingActiveKey = await dbService.getActiveKeyForIp(ip, targetScriptId);
+    // 5. Enforce 1 key per user: per Discord account in Discord mode, per IP otherwise.
+    const existingActiveKey = discordIdentity
+      ? await dbService.getActiveKeyForDiscord(discordIdentity.id, targetScriptId)
+      : await dbService.getActiveKeyForIp(ip, targetScriptId);
     if (existingActiveKey) {
       const res = NextResponse.json({
         success: true,
@@ -332,15 +377,17 @@ export async function POST(req: NextRequest) {
         bound_ip: existingActiveKey.claimed_ip,
         expires_at: existingActiveKey.expires_at,
         already_claimed: true,
-        message: "Active key found for your IP address.",
+        message: discordIdentity
+          ? "You already have an active key for this script."
+          : "Active key found for your IP address.",
       });
       setClaimProof(res, req, existingActiveKey.id);
       return res;
     }
 
-    // 6. Claim fresh key from pool and bind to IP and Discord
-    // discord_user is client-supplied and unverified, so it is intentionally NOT stored on the key.
-    const claimedKey = await dbService.claimKey(targetScriptId, ip);
+    // 6. Claim fresh key from pool and bind to IP (and, in Discord mode, the verified Discord
+    // account from our OAuth cookie). Client-posted `discord_user` is never stored.
+    const claimedKey = await dbService.claimKey(targetScriptId, ip, discordIdentity || undefined);
 
     if (!claimedKey) {
       return NextResponse.json(

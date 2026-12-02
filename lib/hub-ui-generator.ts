@@ -67,6 +67,7 @@ export function generateHubUI(baseUrl: string, hub: HubRecord, scripts: ScriptRe
     .map((s) => {
       const parts: string[] = [];
       parts.push(`id = ${luaQuote(s.id)}`);
+      parts.push(`slug = ${luaQuote(s.slug)}`);
       parts.push(`name = ${luaQuote(s.name)}`);
       parts.push(`game = ${luaQuote(s.game_name || s.name)}`);
       parts.push(`places = ${luaNumList(s.place_ids)}`);
@@ -95,16 +96,13 @@ local SCRIPTS = {
 ${entries}
 }
 
----------------------------------------------------------------- credentials (handed in by the auth loader)
+---------------------------------------------------------------- credentials
+-- The carousel opens without a key and holds no session. Keys are per game: tapping a gated
+-- card runs the key check for that script only, and the auth loader then runs just that
+-- script. Keyless (free) cards launch straight through /launch.
 local genv = (type(getgenv) == "function" and getgenv()) or _G
-local CRED = (type(genv) == "table" and genv.__ATOM) or {}
-local SESSION = tostring(CRED.session or "")
-local KEY = tostring(CRED.key or "")
-local BASE = tostring(CRED.base or "${baseUrl}")
--- A card the player tapped before being sent through the key check (gated script in a
--- freeroam hub). The re-opened hub auto-launches it once the session exists.
-local PENDING_ID = (type(genv) == "table" and genv.__ATOM_PENDING) or nil
-if type(genv) == "table" then genv.__ATOM_PENDING = nil end
+local SESSION, KEY = "", ""
+local BASE = "${baseUrl}"
 local AUTH_REQUIRED = "__ATOM_AUTH_REQUIRED__"
 
 local HttpService = game:GetService("HttpService")
@@ -161,8 +159,8 @@ local function supports(e)
   if (not e.places or #e.places == 0) and not e.universe then return true end
   return has(e.places, game.PlaceId) or (e.universe ~= nil and e.universe == game.GameId)
 end
--- A gated script with no session yet (freeroam hub): tapping it runs the full key check.
-local function needsKey(e) return not e.free and SESSION == "" end
+-- A gated script: tapping it runs the key check for that game (saved keys auto-fill).
+local function needsKey(e) return not e.free end
 
 ---------------------------------------------------------------- services
 local Players = game:GetService("Players")
@@ -265,12 +263,6 @@ for i, e in ipairs(order) do
   if supports(e) then
     if available == 0 then startIndex = i end
     available = available + 1
-  end
-end
-local pendingIndex = nil
-if PENDING_ID and SESSION ~= "" then
-  for i, e in ipairs(order) do
-    if e.id == PENDING_ID and supports(e) then pendingIndex = i; startIndex = i; break end
   end
 end
 local N = #order
@@ -706,11 +698,11 @@ local function advanceSlide(c)
   c.counter.Text = c.imgIndex .. " / " .. #c.images
 end
 
----------------------------------------------------------------- key check (gated script, no session)
--- Runs the hub's full auth flow (Stage-0 probe -> branded auth GUI -> verify). On success the
--- verify payload is a fresh copy of this hub carrying a session; it replaces this one and
--- auto-launches the tapped card (PENDING_ID). If the player closes the key GUI or it fails to
--- open, this carousel comes back.
+---------------------------------------------------------------- key check (gated script)
+-- Runs the full auth flow for ONE script (Stage-0 probe -> branded auth GUI -> verify). On a
+-- valid key, verify returns only that script's payload and the auth loader runs it (it sets a
+-- fresh getgenv().__ATOM.session first, which is how we detect success and close). If the
+-- player closes the key GUI or it fails to open, this carousel comes back.
 local function findAuthGui()
   local roots = {}
   pcall(function() if type(gethui) == "function" then roots[#roots + 1] = gethui() end end)
@@ -723,33 +715,43 @@ local function findAuthGui()
   return nil
 end
 
+local function currentSession()
+  local a = type(genv) == "table" and genv.__ATOM
+  return type(a) == "table" and tostring(a.session or "") or ""
+end
+
 local function requestAuth(c)
   busy = true
-  if type(genv) == "table" then genv.__ATOM_PENDING = c.entry.id end
   gui.Enabled = false
   blur.Size = 0
+  local before = currentSession()
   task.spawn(function()
     local ok, err = pcall(function()
-      local src = game:HttpGet(BASE .. "/api/hub/" .. HUB_SLUG .. "?auth=1&_t=" .. tostring(os.time()))
+      local src = game:HttpGet(BASE .. "/api/hub/" .. HUB_SLUG .. "?auth=1&script=" .. c.entry.slug .. "&_t=" .. tostring(os.time()))
       local fn, lerr = loadstring(src)
       if not fn then error(tostring(lerr), 0) end
       task.spawn(fn)
     end)
-    -- Wait while the key GUI is up. Stop as soon as a new hub takes over (OS.hub changes).
+    -- Wait while the key GUI is up. A new session means the key was accepted and the script
+    -- is starting, so the hub closes.
     local seen, t0, goneAt = false, os.clock(), nil
     while ok and OS.hub == Hub and gui.Parent do
+      local s = currentSession()
+      if s ~= "" and s ~= before then
+        Hub.Destroy()
+        return
+      end
       if findAuthGui() then
         seen, goneAt = true, nil
       elseif seen then
         goneAt = goneAt or os.clock()
-        if os.clock() - goneAt > 8 then break end -- closed / failed (8s grace for the hub to start)
+        if os.clock() - goneAt > 8 then break end -- closed / failed (8s grace for the script to start)
       elseif os.clock() - t0 > 25 then
         break -- the key GUI never appeared
       end
       task.wait(0.5)
     end
     if OS.hub ~= Hub or not gui.Parent then return end
-    if type(genv) == "table" then genv.__ATOM_PENDING = nil end
     gui.Enabled = true
     tw(blur, { Size = 10 }, EASE):Play()
     busy = false
@@ -876,9 +878,10 @@ track(RunService.RenderStepped:Connect(function(dt)
         setStatus(job.entry.name .. " loaded.", "good")
         task.wait(0.45)
         Hub.Destroy()
-      elseif err == AUTH_REQUIRED and not job.entry.free then
-        -- Session missing/expired (e.g. stale credentials from an earlier run): re-run the key check.
-        SESSION, KEY = "", ""
+      elseif err == AUTH_REQUIRED then
+        -- The server says this script needs a key after all: run the key check for it.
+        busy = false
+        hideOverlay()
         requestAuth(job.card)
       else
         busy = false
@@ -986,14 +989,6 @@ setStatus("Thanks for choosing " .. BRAND)
 task.spawn(playIntro, function()
   pos = math.min(startIndex + 2.2, N + 0.6)
   target = startIndex
-  if pendingIndex and cards[pendingIndex] and cards[pendingIndex].ok then
-    -- Back from a successful key check: launch the card the player originally tapped.
-    pos = pendingIndex
-    task.delay(0.35, function()
-      if OS.hub == Hub then tryLaunch(cards[pendingIndex]) end
-    end)
-    return
-  end
   if available > 1 then setStatus(available .. " scripts fit this game  \u{00B7}  " .. hintText, nil, 5)
   else setStatus(hintText) end
 end)

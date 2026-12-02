@@ -92,6 +92,19 @@ describe("generateHubUI", () => {
     expect(verifyLuauBytecode(lua).ok).toBe(true);
   });
 
+  it("keys are per game: gated cards auth by their own slug, no inherited hub session", () => {
+    const lua = generateHubUI("https://example.com", hub, scripts);
+    for (const s of scripts) expect(lua).toContain(`slug = "${s.slug}"`);
+    // The key check targets the tapped script, not the whole hub.
+    expect(lua).toContain('"?auth=1&script=" .. c.entry.slug');
+    // The carousel never picks up a session/key left in getgenv() by an earlier run.
+    expect(lua).toContain('local SESSION, KEY = "", ""');
+    expect(lua).not.toContain("__ATOM_PENDING");
+    // Gated (hub not freeroam, override inherit) vs free override.
+    expect(lua).toMatch(/slug = "aero"[^\n]*free = false/);
+    expect(lua).toMatch(/slug = "rivals"[^\n]*free = true/);
+  });
+
   it("gates the intro splash on hub.intro_enabled", () => {
     const withIntro = generateHubUI("https://example.com", hub, scripts);
     expect(withIntro).toContain("local intro = true");

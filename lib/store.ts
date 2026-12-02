@@ -111,7 +111,7 @@ const SCRIPT_META_COLUMNS =
   "id,name,slug,entry_file,loader_config_id,watermark_text,show_watermark,is_active,use_auth," +
   "is_maintenance,maintenance_message,github_repo,github_branch,github_directory,github_auto_pull," +
   "github_last_commit,github_last_pulled_at,is_obfuscated,obfuscated_at,obfuscation_stats,vm_preset," +
-  "created_at,updated_at";
+  "hub_id,hub_order,game_name,created_at,updated_at";
 
 // Short-lived in-process caches so repeated loader/auth requests don't each hit
 // the database (a single full script row can be ~5 MB).
@@ -1648,6 +1648,31 @@ export const dbService = {
     const db = readLocalDb();
     const existing = db.keys.find(matchesActiveKey);
     return existing || null;
+  },
+
+  // Discord-claim mode: one live key per Discord account per script.
+  async getActiveKeyForDiscord(discordId: string, scriptId: string): Promise<KeyRecord | null> {
+    if (!discordId) return null;
+    const now = Date.now();
+    const live = (k: KeyRecord) =>
+      k.claimed_discord_id === discordId &&
+      (k.status === "claimed" || k.status === "active") &&
+      (!scriptId || k.script_id === scriptId || k.script_id === "all") &&
+      (!k.expires_at || new Date(k.expires_at).getTime() > now);
+
+    if (isSupabaseConfigured && supabase) {
+      try {
+        const { data, error } = await supabase
+          .from("keys")
+          .select("*")
+          .eq("claimed_discord_id", discordId)
+          .in("status", ["claimed", "active"]);
+        if (data && !error) return ((data as KeyRecord[]).find(live)) || null;
+      } catch (err) {
+        console.error("Supabase getActiveKeyForDiscord error:", err);
+      }
+    }
+    return readLocalDb().keys.find(live) || null;
   },
 
   async claimKey(scriptId: string, ip: string, discord?: { id: string; tag: string }): Promise<KeyRecord | null> {

@@ -7,8 +7,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { dbService, type HubRecord, type ScriptRecord } from "@/lib/store";
 import { getClientIp, normalizeIp } from "@/lib/ip";
 import { encryptSessionPayload } from "@/lib/crypto-util";
-import { bundleModules, obfuscateLuauVM, verifyLuauBytecode } from "@/lib/obfuscator";
-import { wrapPolymorphicLuau } from "@/lib/polymorphic";
+import { getHubScriptPayload } from "@/lib/hub-delivery";
 
 export const dynamic = "force-dynamic";
 
@@ -18,29 +17,6 @@ function scriptIsOpen(hub: HubRecord, s: ScriptRecord): boolean {
   if (o === "free") return true;
   if (o === "gated") return false;
   return hub.freeroam === true;
-}
-
-/** Fetch (or build + cache) a hub script's self-contained, obfuscated payload. */
-async function getScriptPayload(script: ScriptRecord): Promise<string | null> {
-  let payload = await dbService.getProtectedPayload(script.slug);
-  if (payload) return payload;
-  // Obfuscate-on-miss. Hub scripts are bundled self-contained (no dynamic module streaming,
-  // which the hub-only guard blocks on the standalone loader route).
-  const modules = script.modules || {};
-  if (Object.keys(modules).length === 0) return null;
-  const entry = script.entry_file || "main.lua";
-  const bundled =
-    Object.keys(modules).length === 1
-      ? modules[entry] || Object.values(modules)[0]
-      : bundleModules({ entryFile: entry, files: modules });
-  try {
-    const vm = await obfuscateLuauVM(bundled, { preset: (script.vm_preset as any) || "balanced" });
-    payload = vm.ok && verifyLuauBytecode(vm.output).ok ? vm.output : wrapPolymorphicLuau(bundled);
-  } catch {
-    payload = wrapPolymorphicLuau(bundled);
-  }
-  dbService.saveProtectedPayload(script.slug, payload).catch(() => {});
-  return payload;
 }
 
 export async function POST(req: NextRequest, { params }: { params: Promise<{ slug: string }> }) {
@@ -96,16 +72,19 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ slu
 
   const open = scriptIsOpen(hub, script);
 
-  // Authorize gated launches: a valid hub session (bound to this hub + IP), or a valid key
-  // scoped to this hub ('all' or the hub id).
+  // Authorize gated launches: a valid session for THIS script (or a legacy hub-wide session),
+  // bound to the request IP, or a valid key scoped to this script ('all', the script id, or
+  // the legacy hub id). Keys are per game, so a key for one game never unlocks another.
   if (!open) {
     let authorized = false;
+    const scopeOk = (sid: string | null | undefined) =>
+      sid === script.id || sid === hub.id || sid === "all";
 
     if (sess) {
       const active = await dbService.getSessionById(sess);
       if (
         active &&
-        active.script_id === hub.id &&
+        (active.script_id === script.id || active.script_id === hub.id) &&
         active.status === "active" &&
         active.ip_address &&
         normalizeIp(active.ip_address) === requestIp
@@ -123,7 +102,7 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ slu
       if (
         vk &&
         vk.status === "active" &&
-        (vk.script_id === "all" || vk.script_id === hub.id) &&
+        scopeOk(vk.script_id) &&
         (!vk.expires_at || new Date(vk.expires_at).getTime() > Date.now()) &&
         deviceOk
       ) {
@@ -133,13 +112,13 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ slu
 
     if (!authorized) {
       return NextResponse.json(
-        { error: "Unauthorized. A valid hub session or key is required to launch this script." },
+        { error: "Unauthorized. A valid key for this script is required to launch it." },
         { status: 401 }
       );
     }
   }
 
-  const payload = await getScriptPayload(script);
+  const payload = await getHubScriptPayload(script);
   if (!payload) {
     return NextResponse.json({ error: "Script payload not available." }, { status: 404 });
   }

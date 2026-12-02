@@ -1,9 +1,10 @@
 // app/api/hub/[slug]/route.ts
 // The hub loadstring entry point:
 //   loadstring(game:HttpGet(".../api/hub/<slug>"))()
-// freeroam OFF -> emits a Stage-0 pre-flight stub that probes /api/auth/probe?hub=<slug>,
-//                which returns the branded auth GUI; on a valid key the GUI runs the hub UI.
-// freeroam ON  -> serves the obfuscated hub carousel directly (no key), unless ?auth=1.
+// Plain GET       -> the obfuscated hub carousel, keyless (no script code inside it).
+// ?auth=1&script= -> Stage-0 pre-flight for ONE member script: probe -> branded auth GUI ->
+//                    verify, which delivers only that script's payload (keys are per game).
+// hub.freeroam now only sets whether member scripts default to keyless ('inherit').
 import { NextRequest, NextResponse } from "next/server";
 import { dbService } from "@/lib/store";
 import { getClientIp } from "@/lib/ip";
@@ -103,20 +104,34 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ slug
     "X-Frame-Options": "DENY",
   };
 
-  // FREEROAM: no key — serve the obfuscated carousel directly. `?auth=1` forces the key check
-  // even on a freeroam hub: the carousel requests it when the player taps a script whose
-  // override is 'gated', and the verified session then unlocks it (and every other gated card).
-  const forceAuth = new URL(req.url).searchParams.get("auth") === "1";
-  if (hub.freeroam && !forceAuth) {
+  // The hub carousel itself is always keyless: it carries only names, game bindings and
+  // screenshots, never script code. Keys are per game. When the player taps a gated card the
+  // carousel loads `?auth=1&script=<member slug>`, which runs the key check for THAT script
+  // only (Stage-0 probe -> branded auth GUI -> verify), and verify then delivers only that
+  // script's obfuscated payload. Keys are remembered per game by the auth GUI.
+  const url = new URL(req.url);
+  const forceAuth = url.searchParams.get("auth") === "1";
+  if (!forceAuth) {
     const payload = await getObfuscatedHubUI(baseUrl, hub);
     return new NextResponse(payload, { status: 200, headers: secureHeaders });
   }
 
-  // GATED: Stage-0 pre-flight → /api/auth/probe?hub=<slug> → branded auth GUI → verify → hub UI.
+  const memberParam = (url.searchParams.get("script") || "").trim().toLowerCase();
+  if (!/^[a-z0-9_-]{1,64}$/.test(memberParam)) {
+    return new NextResponse(`-- Error: script required.`, { status: 400, headers: secureHeaders });
+  }
+  const member = await dbService.getScriptMetaBySlug(memberParam);
+  // CROSS-HUB GUARD: only this hub's own active members can be authed through it.
+  if (!member || member.hub_id !== hub.id || member.is_active === false) {
+    return new NextResponse(NOT_FOUND, { status: 404, headers: { "Content-Type": "text/plain" } });
+  }
+  const authSlug = member.slug.toLowerCase();
+
+  // Stage-0 pre-flight → /api/auth/probe?slug=<member> → branded auth GUI → verify → that script.
   const stage0Stub = `--[=[ AtomProtect Hub - Stage 0 Pre-Flight Guard ]=]
 local HttpService = game:GetService("HttpService")
 local BASE_URL = "${baseUrl}"
-local HUB_SLUG = "${slug.toLowerCase()}"
+local HUB_SLUG = "${authSlug}"
 
 local function executePreFlight()
     local getReq = nil
@@ -128,7 +143,7 @@ local function executePreFlight()
 
     local challengeData = nil
     pcall(function()
-        local raw = game:HttpGet(BASE_URL .. "/api/auth/probe?hub=" .. HUB_SLUG .. "&_t=" .. os.time())
+        local raw = game:HttpGet(BASE_URL .. "/api/auth/probe?slug=" .. HUB_SLUG .. "&_t=" .. os.time())
         if type(raw) == "string" and #raw > 0 then challengeData = HttpService:JSONDecode(raw) end
     end)
     if type(challengeData) ~= "table" or not challengeData.session_id or not challengeData.challenges then return end
@@ -188,7 +203,7 @@ pcall(function()
 end)
 `;
 
-  const cacheKey = `${baseUrl}:${slug.toLowerCase()}`;
+  const cacheKey = `${baseUrl}:${slug.toLowerCase()}:${authSlug}`;
   const cached = stage0VmCache.get(cacheKey);
   let finalPayload: string;
   if (cached && Date.now() - cached.cachedAt < STAGE0_CACHE_TTL_MS) {
