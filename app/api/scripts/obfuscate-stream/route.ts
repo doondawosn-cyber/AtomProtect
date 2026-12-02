@@ -44,6 +44,7 @@ export async function POST(req: NextRequest) {
     github_directory = "",
     github_token,
     github_auto_pull = false,
+    hub_id,
   } = body;
 
   if (!name || !entry_file || !modules || Object.keys(modules).length === 0) {
@@ -177,6 +178,9 @@ export async function POST(req: NextRequest) {
         obfuscated_at: new Date().toISOString(),
         obfuscation_stats: stats,
         vm_preset: vmPreset,
+        // Hub membership: when present, this script is created as a hub-only member (no
+        // standalone loadstring). Game binding is set separately via /api/hubs/[id]/scripts.
+        ...(hub_id && typeof hub_id === "string" ? { hub_id } : {}),
       });
 
       await dbService.saveProtectedPayload(cleanSlug, obfResult.output, stats);

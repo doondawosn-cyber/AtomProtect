@@ -18,6 +18,7 @@ import {
   X,
   Activity,
   ScrollText,
+  LayoutGrid,
 } from "lucide-react";
 import LogoutButton from "@/components/LogoutButton";
 import { Logo, buttonClasses } from "@/components/ui";
@@ -27,6 +28,7 @@ import { cn, focusRing } from "@/lib/utils";
 // told apart by their glyph, not by a per-feature color.
 const NAV_ITEMS = [
   { href: "/dashboard/scripts", label: "Scripts Vault", icon: Terminal },
+  { href: "/dashboard/hubs", label: "Hubs", icon: LayoutGrid },
   { href: "/dashboard/loader-builder", label: "Build Auth Loader", icon: Sliders },
   { href: "/dashboard/checkpoints", label: "Checkpoints & Profile", icon: CheckCircle2 },
   { href: "/dashboard/keys", label: "Keys Pool", icon: Key },

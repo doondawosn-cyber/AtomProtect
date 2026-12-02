@@ -154,6 +154,48 @@ CREATE TRIGGER trg_scripts_updated_at
 BEFORE UPDATE ON public.scripts
 FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
 
+-- ----------------------------------------------------------------------------
+-- 6b. Hubs (containers holding many scripts, each bound to a Roblox game).
+-- Authoritative definition lives in migration/004_hubs.sql; mirrored here so a
+-- fresh install from this file matches. A script with hub_id set is hub-only.
+-- ----------------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS public.hubs (
+    id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    slug TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    freeroam BOOLEAN NOT NULL DEFAULT false,
+    loader_config_id UUID REFERENCES public.loader_configs(id) ON DELETE SET NULL,
+    brand_name TEXT NOT NULL DEFAULT 'AtomWare',
+    brand_tag TEXT NOT NULL DEFAULT 'HUB',
+    accent_a TEXT NOT NULL DEFAULT '#a970ff',
+    accent_b TEXT NOT NULL DEFAULT '#7c5cff',
+    intro_enabled BOOLEAN NOT NULL DEFAULT true,
+    is_active BOOLEAN NOT NULL DEFAULT true,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now()),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
+);
+DROP TRIGGER IF EXISTS trg_hubs_updated_at ON public.hubs;
+CREATE TRIGGER trg_hubs_updated_at
+BEFORE UPDATE ON public.hubs
+FOR EACH ROW EXECUTE FUNCTION public.handle_updated_at();
+
+ALTER TABLE public.scripts
+    ADD COLUMN IF NOT EXISTS hub_id UUID REFERENCES public.hubs(id) ON DELETE CASCADE,
+    ADD COLUMN IF NOT EXISTS hub_order INTEGER NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS game_name TEXT,
+    ADD COLUMN IF NOT EXISTS place_ids BIGINT[] NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS lobby_place_ids BIGINT[] NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS universe_id BIGINT,
+    ADD COLUMN IF NOT EXISTS game_media JSONB NOT NULL DEFAULT '[]'::jsonb,
+    ADD COLUMN IF NOT EXISTS match_only BOOLEAN NOT NULL DEFAULT false,
+    ADD COLUMN IF NOT EXISTS freeroam_override TEXT NOT NULL DEFAULT 'inherit';
+DO $$ BEGIN
+    ALTER TABLE public.scripts ADD CONSTRAINT scripts_freeroam_override_chk
+        CHECK (freeroam_override IN ('inherit','free','gated'));
+EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+CREATE INDEX IF NOT EXISTS scripts_hub_idx
+    ON public.scripts (hub_id, hub_order) WHERE hub_id IS NOT NULL;
+
 -- ============================================================================
 -- 7. License Keys Pool (Staff Keys, HWID/IP Locks, Durations)
 -- ============================================================================

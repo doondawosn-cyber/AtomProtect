@@ -66,6 +66,15 @@ export async function GET(
     );
   }
 
+  // HUB-ONLY: hub member modules are never served through the standalone loader path.
+  // They are delivered only via the hub's authenticated /launch route.
+  if (script.hub_id) {
+    return new NextResponse(
+      `-- Error: Script with slug '${slug}' not found.\ngame.Players.LocalPlayer:Kick("[AERO AUTH] Invalid Script")`,
+      { status: 404, headers: { "Content-Type": "text/plain" } }
+    );
+  }
+
   // Authorization gate: If script requires auth and requester is not admin, verify key or session
   if (script.use_auth !== false && !(await isAuthenticated())) {
     const { searchParams } = new URL(req.url);

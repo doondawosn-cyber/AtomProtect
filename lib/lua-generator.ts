@@ -1680,6 +1680,20 @@ ${
         pcall(showChangelog, payloadData.changelog)
     end
 
+    -- Hand session credentials to the payload via a getgenv() table. A hub carousel reads
+    -- getgenv().__ATOM to make its own authenticated per-card /launch calls; ordinary scripts
+    -- ignore it. Harmless for single-script payloads (they already run under this session).
+    pcall(function()
+        local _g = (type(getgenv) == "function" and getgenv()) or _G
+        if type(_g) == "table" then
+            _g.__ATOM = _g.__ATOM or {}
+            _g.__ATOM.session = sessionToken
+            _g.__ATOM.key = _tostring(userKey or "")
+            _g.__ATOM.nonce = _tostring(nonce or "")
+            _g.__ATOM.base = BASE_URL
+        end
+    end)
+
     local runPayload, loadErr = _loadstring(finalCode)
     finalCode = nil -- Zero source code string in memory immediately
 

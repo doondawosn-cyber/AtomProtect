@@ -27,6 +27,8 @@ import { Card, CardHeader, CardBody, Switch, Tabs, TabsList, TabsTrigger } from 
 interface Props {
   loaderConfigs: LoaderConfigRecord[];
   onScriptCreated: (script: ScriptRecord) => void;
+  /** When set, uploaded scripts are created as hub-only members of this hub. */
+  hubId?: string;
 }
 
 interface CompletedStats {
@@ -49,7 +51,7 @@ const OBF_STEPS: { id: string; label: string }[] = [
   { id: "saving", label: "Disk & Database Storage Sync" },
 ];
 
-export default function ModularScriptUploader({ loaderConfigs, onScriptCreated }: Props) {
+export default function ModularScriptUploader({ loaderConfigs, onScriptCreated, hubId }: Props) {
   const [filesMap, setFilesMap] = useState<Record<string, string>>({});
   const [scriptName, setScriptName] = useState("");
   const [scriptSlug, setScriptSlug] = useState("");
@@ -240,6 +242,7 @@ export default function ModularScriptUploader({ loaderConfigs, onScriptCreated }
           github_token: githubToken.trim() || null,
           github_auto_pull: githubAutoPull,
           github_last_commit: githubLastCommit || null,
+          ...(hubId ? { hub_id: hubId } : {}),
         }),
       });
 

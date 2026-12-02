@@ -382,6 +382,16 @@ export async function GET(
     );
   }
 
+  // HUB-ONLY: a script that belongs to a hub has no standalone public loadstring.
+  // The hub UI (and its per-script /launch route) is the only way in. Treat a direct
+  // hit exactly like "not found" so membership can't be probed from the outside.
+  if (script.hub_id) {
+    return new NextResponse(
+      `-- Error: Script with slug '${slug}' not found.\ngame.Players.LocalPlayer:Kick("[AERO AUTH] Invalid Script URL")`,
+      { status: 404, headers: { "Content-Type": "text/plain" } }
+    );
+  }
+
   // Determine host baseUrl
   const protocol = req.headers.get("x-forwarded-proto") || "http";
   const host = req.headers.get("host") || "localhost:3000";

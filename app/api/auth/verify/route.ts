@@ -1,9 +1,10 @@
 import { NextRequest, NextResponse } from "next/server";
 import { publicError } from "@/lib/http-errors";
-import { dbService, isStaffReviewKey, HWID_RE, HWID_RESET_COOLDOWN_HOURS, normalizeHwid, type ScriptRecord } from "@/lib/store";
+import { dbService, isStaffReviewKey, HWID_RE, HWID_RESET_COOLDOWN_HOURS, normalizeHwid, type ScriptRecord, type HubRecord } from "@/lib/store";
 import { bundleModularScript } from "@/lib/module-bundler";
 import { obfuscateLuauVM, bundleModules } from "@/lib/obfuscator";
 import { wrapPolymorphicLuau } from "@/lib/polymorphic";
+import { getObfuscatedHubUI } from "@/lib/hub-delivery";
 import { syncScriptFromGitHub } from "@/lib/github-sync";
 import { sendExecutionWebhook } from "@/lib/discord-webhook";
 import { getClientIp, normalizeIp, getClientGeo } from "@/lib/ip";
@@ -253,6 +254,34 @@ export async function POST(req: NextRequest) {
         if (Date.now() - lastPull > 60 * 1000) {
           syncScriptFromGitHub(script.id).catch(() => {});
         }
+      }
+    }
+
+    // HUB-SCOPED VERIFY: a hub slug has no scripts row. Resolve the hub and represent it with a
+    // synthetic ScriptRecord so all of the existing key/claim/IP/session machinery below runs
+    // unchanged (session.script_id = hub.id, keys scoped to 'all' or hub.id). Only the payload
+    // step is branched (further down) to deliver the obfuscated hub carousel instead of a script.
+    let hub: HubRecord | null = null;
+    if (!script && script_slug) {
+      hub = await dbService.getHubBySlug(String(script_slug).trim().toLowerCase());
+      if (hub) {
+        script = {
+          id: hub.id,
+          name: hub.name,
+          slug: hub.slug,
+          entry_file: "main.lua",
+          modules: {},
+          loader_config_id: hub.loader_config_id ?? null,
+          watermark_text: hub.brand_name,
+          show_watermark: true,
+          is_active: hub.is_active,
+          use_auth: true,
+          is_maintenance: false,
+          created_at: hub.created_at,
+          updated_at: hub.updated_at,
+        } as ScriptRecord;
+        targetScriptName = script.name;
+        targetScriptId = script.id;
       }
     }
 
@@ -666,7 +695,7 @@ export async function POST(req: NextRequest) {
         key_label: keyRecord.notes || "Staff Review Key",
       });
 
-      let rawPayload: string = (await dbService.getProtectedPayload(script.slug)) || "";
+      let rawPayload: string = hub ? await getObfuscatedHubUI(baseUrl, hub) : (await dbService.getProtectedPayload(script.slug)) || "";
       if (!rawPayload) {
         const bundled = bundleModularScript({
           entryFile: script.entry_file || "init.lua",
@@ -813,29 +842,37 @@ export async function POST(req: NextRequest) {
       }).catch((e) => console.error("Webhook dispatch error:", e));
     }
 
-    // Instant delivery of pre-obfuscated AtomProtect VM payload
-    let rawPayload: string = (await dbService.getProtectedPayload(script.slug)) || "";
-    if (!rawPayload) {
-      const bundled = bundleModularScript({
-        entryFile: script.entry_file || "init.lua",
-        files: script.modules || {},
-        dynamicStreaming: true,
-        slug: script.slug,
-        sessionToken: session.id,
-        baseUrl,
-        key: (key || keyRecord.key_string || "").trim(),
-        obfuscate: false,
-      });
-      const obfRes = await obfuscateLuauVM(bundled, { preset: "balanced" });
-      // SECURITY: see matching comment above -- never fall back to raw/unobfuscated
-      // source on an obfuscation failure.
-      if (obfRes.ok) {
-        rawPayload = obfRes.output;
-      } else {
-        console.error(`[verify] VM obfuscation failed for "${script.slug}", falling back to polymorphic wrap: ${obfRes.error}`);
-        rawPayload = wrapPolymorphicLuau(bundled);
+    // Instant delivery of pre-obfuscated AtomProtect VM payload.
+    // For a hub-scoped verify, the "payload" is the obfuscated hub carousel (built + cached by
+    // hub-delivery); the loader decrypts and runs it exactly like a single-script payload, and
+    // the carousel then makes its own authenticated /launch calls per card.
+    let rawPayload: string;
+    if (hub) {
+      rawPayload = await getObfuscatedHubUI(baseUrl, hub);
+    } else {
+      rawPayload = (await dbService.getProtectedPayload(script.slug)) || "";
+      if (!rawPayload) {
+        const bundled = bundleModularScript({
+          entryFile: script.entry_file || "init.lua",
+          files: script.modules || {},
+          dynamicStreaming: true,
+          slug: script.slug,
+          sessionToken: session.id,
+          baseUrl,
+          key: (key || keyRecord.key_string || "").trim(),
+          obfuscate: false,
+        });
+        const obfRes = await obfuscateLuauVM(bundled, { preset: "balanced" });
+        // SECURITY: see matching comment above -- never fall back to raw/unobfuscated
+        // source on an obfuscation failure.
+        if (obfRes.ok) {
+          rawPayload = obfRes.output;
+        } else {
+          console.error(`[verify] VM obfuscation failed for "${script.slug}", falling back to polymorphic wrap: ${obfRes.error}`);
+          rawPayload = wrapPolymorphicLuau(bundled);
+        }
+        dbService.saveProtectedPayload(script.slug, rawPayload, obfRes.stats).catch(console.error);
       }
-      dbService.saveProtectedPayload(script.slug, rawPayload, obfRes.stats).catch(console.error);
     }
 
     const nonce = Date.now().toString(36) + Math.random().toString(36).slice(2, 8);

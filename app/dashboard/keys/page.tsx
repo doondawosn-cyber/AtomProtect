@@ -60,6 +60,8 @@ function isStaffReviewKey(k: KeyRecord | null | undefined): boolean {
   );
 }
 
+type HubOption = { id: string; name: string; slug: string };
+
 function isLifetimePaidKey(k: KeyRecord | null | undefined): boolean {
   if (!k) return false;
   if (isStaffReviewKey(k)) return false;
@@ -69,6 +71,7 @@ function isLifetimePaidKey(k: KeyRecord | null | undefined): boolean {
 export default function KeysPage() {
   const [keys, setKeys] = useState<KeyRow[]>([]);
   const [scripts, setScripts] = useState<ScriptRecord[]>([]);
+  const [hubs, setHubs] = useState<HubOption[]>([]);
   const [bannedIps, setBannedIps] = useState<Record<string, { reason: string; banned_at: string }>>({});
   const [loading, setLoading] = useState(true);
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -119,18 +122,60 @@ export default function KeysPage() {
 
   const fetchScripts = async () => {
     try {
-      const res = await fetch("/api/scripts");
-      const data = await res.json();
+      const [scriptsRes, hubsRes] = await Promise.all([fetch("/api/scripts"), fetch("/api/hubs")]);
+      const data = await scriptsRes.json();
+      const hubData = hubsRes.ok ? await hubsRes.json().catch(() => ({})) : {};
+      const hubList: HubOption[] = Array.isArray(hubData.hubs)
+        ? hubData.hubs.map((h: HubOption) => ({ id: h.id, name: h.name, slug: h.slug }))
+        : [];
+      setHubs(hubList);
       if (data.scripts) {
         setScripts(data.scripts);
-        if (data.scripts.length > 0 && !genScriptId) {
-          setGenScriptId(data.scripts[0].id);
+        if (!genScriptId) {
+          // Hub member scripts can't be keyed individually (a hub key unlocks the whole hub),
+          // so default to the first standalone script, then the first hub.
+          const first = (data.scripts as ScriptRecord[]).find((s) => !s.hub_id);
+          setGenScriptId(first?.id ?? hubList[0]?.id ?? "all");
         }
       }
     } catch (err) {
       console.error(err);
     }
   };
+
+  /** Display name for a key's scope: a standalone script, a hub, or universal. */
+  const scopeName = (scriptId: string | null | undefined): string | null => {
+    if (!scriptId || scriptId === "all") return null;
+    const s = scripts.find((x) => x.id === scriptId);
+    if (s) return s.name;
+    const h = hubs.find((x) => x.id === scriptId);
+    return h ? `Hub: ${h.name}` : null;
+  };
+  const standaloneScripts = scripts.filter((s) => !s.hub_id);
+
+  const renderScopeOptions = (withSlug: boolean) => (
+    <>
+      <option value="all">Universal (all scripts + hubs)</option>
+      {standaloneScripts.length > 0 && (
+        <optgroup label="Scripts">
+          {standaloneScripts.map((s) => (
+            <option key={s.id} value={s.id}>
+              {withSlug ? `${s.name} (${s.slug})` : s.name}
+            </option>
+          ))}
+        </optgroup>
+      )}
+      {hubs.length > 0 && (
+        <optgroup label="Hubs (one key unlocks every script in the hub)">
+          {hubs.map((h) => (
+            <option key={h.id} value={h.id}>
+              {withSlug ? `${h.name} (${h.slug})` : h.name}
+            </option>
+          ))}
+        </optgroup>
+      )}
+    </>
+  );
 
   const handlePurgeExpired = async () => {
     setPurging(true);
@@ -348,12 +393,12 @@ export default function KeysPage() {
     // 2. Search Query Filter
     if (searchQuery.trim()) {
       const q = searchQuery.toLowerCase().trim();
-      const boundScript = scripts.find((s) => s.id === k.script_id);
+      const boundName = scopeName(k.script_id);
       const matchKey = k.key_string?.toLowerCase().includes(q);
       const matchNote = k.notes?.toLowerCase().includes(q);
       const matchDiscord = k.claimed_discord_tag?.toLowerCase().includes(q);
       const matchIp = k.claimed_ip?.toLowerCase().includes(q);
-      const matchScript = boundScript?.name?.toLowerCase().includes(q);
+      const matchScript = boundName?.toLowerCase().includes(q);
       return matchKey || matchNote || matchDiscord || matchIp || matchScript;
     }
 
@@ -557,7 +602,7 @@ export default function KeysPage() {
               />
             ) : (
               filteredKeys.map((k) => {
-                const boundScript = scripts.find((s) => s.id === k.script_id);
+                const boundName = scopeName(k.script_id);
                 const isLifetime = isLifetimePaidKey(k);
                 const isStaff = isStaffReviewKey(k);
                 const ipBanned = Boolean(k.claimed_ip && bannedIps[k.claimed_ip]);
@@ -625,7 +670,7 @@ export default function KeysPage() {
                     <TableCell>{renderStatusBadge(k)}</TableCell>
 
                     <TableCell muted truncate={180}>
-                      {k.script_id === "all" ? "Universal (all scripts)" : boundScript ? boundScript.name : "Universal"}
+                      {k.script_id === "all" ? "Universal (all scripts)" : boundName ?? "Universal"}
                     </TableCell>
 
                     {/* Bound identity */}
@@ -822,12 +867,7 @@ export default function KeysPage() {
 
           <Field label="Script" htmlFor="gen-script">
             <Select id="gen-script" value={genScriptId} onChange={(e) => setGenScriptId(e.target.value)}>
-              <option value="all">Universal (all scripts)</option>
-              {scripts.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name} ({s.slug})
-                </option>
-              ))}
+              {renderScopeOptions(true)}
             </Select>
           </Field>
 
@@ -886,12 +926,7 @@ export default function KeysPage() {
 
           <Field label="Script scope" htmlFor="staff-script">
             <Select id="staff-script" value={staffScriptId} onChange={(e) => setStaffScriptId(e.target.value)}>
-              <option value="all">Universal (all scripts)</option>
-              {scripts.map((s) => (
-                <option key={s.id} value={s.id}>
-                  {s.name}
-                </option>
-              ))}
+              {renderScopeOptions(false)}
             </Select>
           </Field>
 

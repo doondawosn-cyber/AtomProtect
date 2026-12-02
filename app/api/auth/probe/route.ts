@@ -58,15 +58,28 @@ function classifyFlags(tamperFlags: string[]): {
 export async function GET(req: NextRequest) {
   cleanupOldSessions();
   const { searchParams } = new URL(req.url);
-  const slug = (searchParams.get("slug") || "").trim().toLowerCase();
+  const slugParam = (searchParams.get("slug") || "").trim().toLowerCase();
+  const hubParam = (searchParams.get("hub") || "").trim().toLowerCase();
 
-  if (!slug) {
+  if (!slugParam && !hubParam) {
     return NextResponse.json({ error: "Script slug required." }, { status: 400 });
   }
 
-  const script = await dbService.getScriptMetaBySlug(slug);
-  if (!script) {
-    return NextResponse.json({ error: "Script not found." }, { status: 404 });
+  // Hub-scoped probe: the challenge session is keyed by the hub's slug; verify resolves it
+  // back to the hub. (A hub slug has no scripts row, so the standard script lookup is skipped.)
+  let slug: string;
+  if (hubParam) {
+    const hub = await dbService.getHubBySlug(hubParam);
+    if (!hub || hub.is_active === false) {
+      return NextResponse.json({ error: "Hub not found." }, { status: 404 });
+    }
+    slug = hub.slug;
+  } else {
+    slug = slugParam;
+    const script = await dbService.getScriptMetaBySlug(slug);
+    if (!script) {
+      return NextResponse.json({ error: "Script not found." }, { status: 404 });
+    }
   }
 
   const clientIp = getClientIp(req);
@@ -202,9 +215,10 @@ export async function POST(req: NextRequest) {
       expires_in_sec: 120,
     });
 
-    // 4. Retrieve Script & Loader Config
+    // 4. Retrieve Script (or Hub) & Loader Config
     const script = await dbService.getScriptMetaBySlug(slug);
-    if (!script) {
+    const hub = script ? null : await dbService.getHubBySlug(slug);
+    if (!script && !hub) {
       return NextResponse.json({ error: "Script not found." }, { status: 404 });
     }
 
@@ -212,9 +226,10 @@ export async function POST(req: NextRequest) {
     const host = req.headers.get("host") || "localhost:3000";
     const baseUrl = `${protocol}://${host}`;
 
+    const loaderConfigId = script ? script.loader_config_id : hub?.loader_config_id;
     let loaderConfig = null;
-    if (script.loader_config_id) {
-      loaderConfig = await dbService.getLoaderConfigById(script.loader_config_id);
+    if (loaderConfigId) {
+      loaderConfig = await dbService.getLoaderConfigById(loaderConfigId);
     }
     if (!loaderConfig) {
       const configs = await dbService.getLoaderConfigs();
@@ -240,8 +255,8 @@ export async function POST(req: NextRequest) {
       show_discord_button: loaderConfig?.show_discord_button,
       discord_button_text: loaderConfig?.discord_button_text,
       discord_invite_url:  loaderConfig?.discord_invite_url,
-      watermark_text:      script.watermark_text || loaderConfig?.watermark_text || "AERO PROTECT",
-      show_watermark:      script.show_watermark !== false && loaderConfig?.show_watermark !== false,
+      watermark_text:      script?.watermark_text || loaderConfig?.watermark_text || "AERO PROTECT",
+      show_watermark:      (script ? script.show_watermark !== false : true) && loaderConfig?.show_watermark !== false,
       layout_positions:    loaderConfig?.layout_positions,
     });
 

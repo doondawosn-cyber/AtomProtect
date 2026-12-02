@@ -74,6 +74,33 @@ export interface ScriptRecord {
     layers?: string[];
   } | null;
   vm_preset?: "balanced" | "maximum" | "ultra" | string;
+  // --- Hub membership + game binding (migration/004_hubs.sql). All optional so non-hub
+  // scripts are unaffected. A script with hub_id set is HUB-ONLY: the standalone loader refuses it. ---
+  hub_id?: string | null;
+  hub_order?: number;
+  game_name?: string | null;
+  place_ids?: number[];        // Roblox place ids this script matches
+  lobby_place_ids?: number[];  // optional lobby/hub place ids (match-only hint)
+  universe_id?: number | null;
+  game_media?: (number | string)[]; // ordered asset ids for the carousel screenshots
+  match_only?: boolean;
+  freeroam_override?: "inherit" | "free" | "gated";
+  created_at: string;
+  updated_at: string;
+}
+
+export interface HubRecord {
+  id: string;
+  slug: string;
+  name: string;
+  freeroam: boolean;
+  loader_config_id?: string | null;
+  brand_name: string;
+  brand_tag: string;
+  accent_a: string;
+  accent_b: string;
+  intro_enabled: boolean;
+  is_active: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -502,6 +529,7 @@ export interface BypassAttemptRecord {
 interface LocalDatabase {
   loader_configs: LoaderConfigRecord[];
   scripts: ScriptRecord[];
+  hubs?: HubRecord[];
   keys: KeyRecord[];
   sessions: SessionRecord[];
   execution_logs: ExecutionLog[];
@@ -610,6 +638,7 @@ const defaultCheckpoints: CheckpointItem[] = [
 const initialDb: LocalDatabase = {
   loader_configs: [defaultLoaderConfig],
   scripts: [],
+  hubs: [],
   keys: [],
   sessions: [],
   execution_logs: [],
@@ -1143,12 +1172,31 @@ export const dbService = {
         updated_at: record.updated_at,
       };
 
+      // Hub membership columns (migration/004_hubs.sql). Only sent when the script actually
+      // belongs to a hub, so saving ordinary scripts on an un-migrated DB is unaffected.
+      const HUB_COLUMNS = [
+        "hub_id", "hub_order", "game_name", "place_ids", "lobby_place_ids",
+        "universe_id", "game_media", "match_only", "freeroam_override",
+      ] as const;
+      if (record.hub_id) {
+        supabaseRecord.hub_id = UUID_REGEX.test(String(record.hub_id).trim()) ? String(record.hub_id).trim() : null;
+        supabaseRecord.hub_order = Number.isFinite(record.hub_order) ? record.hub_order : 0;
+        if (record.game_name != null) supabaseRecord.game_name = record.game_name;
+        if (record.place_ids) supabaseRecord.place_ids = record.place_ids;
+        if (record.lobby_place_ids) supabaseRecord.lobby_place_ids = record.lobby_place_ids;
+        if (record.universe_id != null) supabaseRecord.universe_id = record.universe_id;
+        if (record.game_media) supabaseRecord.game_media = record.game_media;
+        if (record.match_only != null) supabaseRecord.match_only = record.match_only === true;
+        if (record.freeroam_override) supabaseRecord.freeroam_override = record.freeroam_override;
+      }
+
       try {
         const { error } = await supabase.from("scripts").upsert(supabaseRecord);
         if (error) {
-          console.warn("Supabase upsert script failed, trying fallback without loader_config_id:", error.message);
-          // Retry without loader_config_id in case foreign key was missing
-          const fallbackRecord = { ...supabaseRecord, loader_config_id: null };
+          console.warn("Supabase upsert script failed, trying fallback without loader_config_id / hub columns:", error.message);
+          // Retry without loader_config_id (missing FK) and hub columns (un-migrated DB).
+          const fallbackRecord: any = { ...supabaseRecord, loader_config_id: null };
+          for (const c of HUB_COLUMNS) delete fallbackRecord[c];
           const resFallback = await supabase.from("scripts").upsert(fallbackRecord);
           if (resFallback.error) {
             console.error("Supabase fallback upsert script also failed:", resFallback.error.message);
@@ -1269,6 +1317,220 @@ export const dbService = {
         console.warn("Supabase update protected payload fallback:", err);
       }
     }
+    invalidateScriptCaches();
+  },
+
+  // ---------------------------------------------------------------------------------
+  // Hubs (migration/004_hubs.sql). Containers holding many scripts, each bound to a
+  // Roblox game, fronted by an in-game carousel. Member scripts are hub-only.
+  // ---------------------------------------------------------------------------------
+  async getHubs(): Promise<HubRecord[]> {
+    const local = readLocalDb().hubs || [];
+    if (isSupabaseConfigured && supabase) {
+      try {
+        const { data, error } = await supabase.from("hubs").select("*").order("created_at", { ascending: false });
+        if (data && !error) return data as HubRecord[];
+      } catch (err) {
+        console.error("Supabase getHubs error:", err);
+      }
+    }
+    return local;
+  },
+
+  async getHubById(id: string): Promise<HubRecord | null> {
+    if (!id || !UUID_RE.test(id)) return null;
+    const local = (readLocalDb().hubs || []).find((h) => h.id === id) || null;
+    if (isSupabaseConfigured && supabase) {
+      try {
+        const { data } = await supabase.from("hubs").select("*").eq("id", id).maybeSingle();
+        if (data) return data as HubRecord;
+      } catch (err) {
+        console.error("Supabase getHubById error:", err);
+      }
+    }
+    return local;
+  },
+
+  async getHubBySlug(slug: string): Promise<HubRecord | null> {
+    if (!slug) return null;
+    const normalized = slug.trim().toLowerCase();
+    const local = (readLocalDb().hubs || []).find((h) => h.slug.toLowerCase() === normalized) || null;
+    let remoteAnswered = false;
+    if (isSupabaseConfigured && supabase) {
+      try {
+        const { data, error } = await supabase.from("hubs").select("*").eq("slug", normalized).maybeSingle();
+        if (!error) remoteAnswered = true;
+        if (data && !error) return data as HubRecord;
+      } catch (err) {
+        console.error("Supabase getHubBySlug error:", err);
+      }
+    }
+    // Supabase answered and the hub isn't there -> it doesn't exist (don't resurrect from stale local copy).
+    return remoteAnswered ? null : local;
+  },
+
+  // Member scripts of a hub, ordered for the carousel. Metadata only (no payloads).
+  async getHubScripts(hubId: string): Promise<ScriptRecord[]> {
+    if (!hubId) return [];
+    const HUB_SCRIPT_COLUMNS =
+      "id,name,slug,is_active,is_maintenance,maintenance_message,use_auth,loader_config_id," +
+      "hub_id,hub_order,game_name,place_ids,lobby_place_ids,universe_id,game_media,match_only," +
+      "freeroam_override,is_obfuscated,obfuscated_at,created_at,updated_at";
+    if (isSupabaseConfigured && supabase) {
+      try {
+        const { data, error } = await supabase
+          .from("scripts")
+          .select(HUB_SCRIPT_COLUMNS)
+          .eq("hub_id", hubId)
+          .order("hub_order", { ascending: true })
+          .order("created_at", { ascending: true });
+        if (data && !error) return data as unknown as ScriptRecord[];
+      } catch (err) {
+        console.error("Supabase getHubScripts error:", err);
+      }
+    }
+    return (readLocalDb().scripts || [])
+      .filter((s) => s.hub_id === hubId)
+      .sort((a, b) => (a.hub_order ?? 0) - (b.hub_order ?? 0));
+  },
+
+  async saveHub(hub: Omit<HubRecord, "id" | "created_at" | "updated_at"> & { id?: string }): Promise<HubRecord> {
+    const id = hub.id || crypto.randomUUID();
+    const now = new Date().toISOString();
+    const cleanSlug = (hub.slug || "").trim().toLowerCase().replace(/[^a-z0-9_-]/g, "-");
+    if (!cleanSlug) throw new Error("Hub slug is required.");
+
+    // Slug uniqueness. Supabase is the source of truth when configured. A hub slug must also
+    // not collide with a script slug (verify resolves script-first, then hub, so a shared slug
+    // would shadow the hub).
+    if (isSupabaseConfigured && supabase) {
+      const { data: clash, error: clashErr } = await supabase
+        .from("hubs").select("id,name").eq("slug", cleanSlug).neq("id", id).limit(1);
+      if (clashErr) throw new Error("Could not verify hub slug availability. Please try again.");
+      if (clash && clash.length > 0) {
+        throw new Error(`A hub with the URL slug '${cleanSlug}' already exists ('${clash[0].name}'). Please choose a unique slug.`);
+      }
+      const { data: scriptClash } = await supabase
+        .from("scripts").select("id,name").eq("slug", cleanSlug).limit(1);
+      if (scriptClash && scriptClash.length > 0) {
+        throw new Error(`The slug '${cleanSlug}' is already used by a script ('${scriptClash[0].name}'). Choose a different hub slug.`);
+      }
+    } else {
+      const conflict = (readLocalDb().hubs || []).find((h) => h.slug.toLowerCase() === cleanSlug && h.id !== id);
+      if (conflict) throw new Error(`A hub with the URL slug '${cleanSlug}' already exists ('${conflict.name}').`);
+    }
+
+    const sanitizedLoaderConfigId =
+      hub.loader_config_id && UUID_RE.test(String(hub.loader_config_id).trim())
+        ? String(hub.loader_config_id).trim()
+        : null;
+
+    const existing = (readLocalDb().hubs || []).find((h) => h.id === id);
+    const record: HubRecord = {
+      id,
+      slug: cleanSlug,
+      name: hub.name,
+      freeroam: hub.freeroam === true,
+      loader_config_id: sanitizedLoaderConfigId,
+      brand_name: hub.brand_name || "AtomWare",
+      brand_tag: hub.brand_tag || "HUB",
+      accent_a: hub.accent_a || "#a970ff",
+      accent_b: hub.accent_b || "#7c5cff",
+      intro_enabled: hub.intro_enabled !== false,
+      is_active: hub.is_active !== false,
+      created_at: existing?.created_at || now,
+      updated_at: now,
+    };
+
+    // Persist locally first.
+    const db = readLocalDb();
+    db.hubs = db.hubs || [];
+    const idx = db.hubs.findIndex((h) => h.id === id);
+    if (idx >= 0) db.hubs[idx] = record; else db.hubs.unshift(record);
+    writeLocalDb(db);
+
+    if (isSupabaseConfigured && supabase) {
+      try {
+        const { error } = await supabase.from("hubs").upsert(record);
+        if (error) {
+          console.error("Supabase saveHub upsert failed:", error.message);
+          throw new Error("Saving the hub to the database failed: " + error.message);
+        }
+      } catch (err) {
+        console.error("Supabase saveHub exception:", err);
+        throw err instanceof Error ? err : new Error("Saving the hub to the database failed.");
+      }
+    }
+    return record;
+  },
+
+  async deleteHub(id: string): Promise<void> {
+    if (!id) return;
+    // Collect member slugs first so we can clean their on-disk payload caches.
+    const members = await this.getHubScripts(id);
+    if (isSupabaseConfigured && supabase) {
+      try {
+        // FK `on delete cascade` removes member scripts automatically.
+        await supabase.from("hubs").delete().eq("id", id);
+      } catch (err) {
+        console.error("Supabase deleteHub error:", err);
+      }
+    }
+    // Clean member payload files + local copies (cascade doesn't touch the disk cache).
+    for (const m of members) {
+      if (m.slug) {
+        const pFile = protectedPayloadPath(m.slug);
+        if (pFile && fs.existsSync(pFile)) { try { fs.unlinkSync(pFile); } catch (_) {} }
+      }
+    }
+    const db = readLocalDb();
+    db.hubs = (db.hubs || []).filter((h) => h.id !== id);
+    db.scripts = db.scripts.filter((s) => s.hub_id !== id);
+    writeLocalDb(db);
+    invalidateScriptCaches();
+  },
+
+  // Binds a (hub member) script to a Roblox game and sets its per-script freeroam override / order.
+  async setScriptGameBinding(
+    scriptId: string,
+    binding: {
+      game_name?: string | null;
+      place_ids?: number[];
+      lobby_place_ids?: number[];
+      universe_id?: number | null;
+      game_media?: (number | string)[];
+      match_only?: boolean;
+      freeroam_override?: "inherit" | "free" | "gated";
+      hub_order?: number;
+    }
+  ): Promise<void> {
+    if (!scriptId) return;
+    const patch: Record<string, unknown> = {};
+    if (binding.game_name !== undefined) patch.game_name = binding.game_name;
+    if (binding.place_ids !== undefined) patch.place_ids = binding.place_ids;
+    if (binding.lobby_place_ids !== undefined) patch.lobby_place_ids = binding.lobby_place_ids;
+    if (binding.universe_id !== undefined) patch.universe_id = binding.universe_id;
+    if (binding.game_media !== undefined) patch.game_media = binding.game_media;
+    if (binding.match_only !== undefined) patch.match_only = binding.match_only === true;
+    if (binding.freeroam_override !== undefined) patch.freeroam_override = binding.freeroam_override;
+    if (binding.hub_order !== undefined) patch.hub_order = binding.hub_order;
+    if (Object.keys(patch).length === 0) return;
+
+    if (isSupabaseConfigured && supabase) {
+      try {
+        const { error } = await supabase.from("scripts").update(patch).eq("id", scriptId);
+        if (error) {
+          console.error("Supabase setScriptGameBinding failed:", error.message);
+          throw new Error("Saving the game binding failed: " + error.message);
+        }
+      } catch (err) {
+        console.error("Supabase setScriptGameBinding exception:", err);
+        throw err instanceof Error ? err : new Error("Saving the game binding failed.");
+      }
+    }
+    const db = readLocalDb();
+    const s = db.scripts.find((x) => x.id === scriptId);
+    if (s) { Object.assign(s, patch); writeLocalDb(db); }
     invalidateScriptCaches();
   },
 
