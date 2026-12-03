@@ -245,6 +245,9 @@ export async function POST(req: NextRequest) {
 
     // 4. Validate claim method
     let discordIdentity: { id: string; tag: string } | null = null;
+    // Discord mode: an account's very first key is handed out right after verifying (no tasks);
+    // every key after that, for any script, needs the regular checkpoint tasks.
+    let firstKeyFree = false;
     if (settings.claim_method === "discord_oauth") {
       // Identity comes ONLY from the signed cookie set by our own OAuth callback (client-posted
       // `discord_user` is ignored), and membership + the verified role are re-checked live with
@@ -307,17 +310,26 @@ export async function POST(req: NextRequest) {
         setClaimProof(res, req, owned.id);
         return res;
       }
+
+      // First key ever for this Discord account? The one-time nonce (shared across server
+      // instances) stops parallel requests from turning "first key free" into free keys for
+      // several scripts at once; only one of them can win it.
+      firstKeyFree =
+        !(await dbService.hasDiscordClaimedAnyKey(who.id)) &&
+        (await dbService.consumeNonce(`dc_first_key:${who.id}`, 3600));
     }
 
-    // Checkpoints are required in BOTH modes: Discord mode is "verified Discord member AND the
-    // regular tasks", so being in the server alone doesn't hand out a key for every script.
-    {
+    // Checkpoints: always in checkpoint mode; in Discord mode for every key after the first.
+    if (!firstKeyFree) {
       const { session_id, claim_token } = body;
       if (discordIdentity && (!session_id || !claim_token)) {
-        // A signed-in, verified member who simply hasn't finished the tasks yet (or an older cached
-        // page that auto-claimed straight after Discord): not a bypass attempt, so no strike.
+        // A verified member who already used their free first key and hasn't finished the tasks
+        // yet: not a bypass attempt, so no strike.
         return NextResponse.json(
-          { error: "Complete the checkpoint tasks to claim your key.", checkpoints_required: true },
+          {
+            error: "You've already claimed a key before, so complete the checkpoint tasks to claim this one.",
+            checkpoints_required: true,
+          },
           { status: 403 }
         );
       }

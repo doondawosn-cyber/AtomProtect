@@ -1679,6 +1679,27 @@ export const dbService = {
     return readLocalDb().keys.find(live) || null;
   },
 
+  // Has this Discord account EVER been given a key (any script, any status, expired included)?
+  // Drives "first key is free after verifying; every later key needs the checkpoint tasks".
+  async hasDiscordClaimedAnyKey(discordId: string): Promise<boolean> {
+    if (!discordId) return false;
+    if (isSupabaseConfigured && supabase) {
+      try {
+        const { data, error } = await supabase
+          .from("keys")
+          .select("id")
+          .eq("claimed_discord_id", discordId)
+          .limit(1);
+        if (!error) return Array.isArray(data) && data.length > 0;
+      } catch (err) {
+        console.error("Supabase hasDiscordClaimedAnyKey error:", err);
+      }
+      // Couldn't tell: err on the side of requiring the tasks rather than handing out free keys.
+      return true;
+    }
+    return readLocalDb().keys.some((k) => k.claimed_discord_id === discordId);
+  },
+
   async claimKey(scriptId: string, ip: string, discord?: { id: string; tag: string }): Promise<KeyRecord | null> {
     // Preferred path: one atomic UPDATE ... FOR UPDATE SKIP LOCKED in Postgres, so two
     // concurrent claimants can never be handed the same key (the select-then-update path

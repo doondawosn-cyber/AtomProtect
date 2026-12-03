@@ -281,6 +281,7 @@ export default function ClaimKeyPage() {
     signed_in: boolean;
     tag?: string;
     status?: "verified" | "not_member" | "not_verified" | "error";
+    first_key_free?: boolean; // never claimed a key before -> this one comes right after verifying
   } | null>(null);
   const [discordChecking, setDiscordChecking] = useState(false);
 
@@ -970,9 +971,20 @@ export default function ClaimKeyPage() {
   const allCheckpointsDone =
     checkpoints.length > 0 && checkpoints.every((cp) => completedCpIds.includes(cp.id));
 
-  // Discord mode = verified Discord member AND the regular checkpoint tasks. Being verified no
-  // longer claims a key by itself; it unlocks the tasks.
+  // Discord mode: the first key an account ever claims comes right after verifying; every key
+  // after that (any script) needs the regular checkpoint tasks. The server enforces the same rule.
   const discordVerified = Boolean(discordMe?.signed_in && discordMe.status === "verified");
+  const discordFreeKey = discordVerified && discordMe?.first_key_free === true;
+
+  // First key: claim it automatically the moment they're verified (one shot).
+  const autoClaimedRef = useRef(false);
+  useEffect(() => {
+    if (claimMethod !== "discord_oauth" || !discordFreeKey) return;
+    if (step === "claimed" || loading || autoClaimedRef.current || !scriptSlug) return;
+    autoClaimedRef.current = true;
+    handleClaimKey();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [claimMethod, discordFreeKey, scriptSlug, step, loading]);
 
   // As soon as we know who they are (and which script), show the key their Discord account
   // already owns for it, instead of letting them do the tasks for a second one.
@@ -1015,7 +1027,8 @@ export default function ClaimKeyPage() {
       return;
     }
 
-    if (!sessionId || !claimToken) {
+    const freeFirstKey = claimMethod === "discord_oauth" && discordMe?.first_key_free === true;
+    if (!freeFirstKey && (!sessionId || !claimToken)) {
       setError("Missing checkpoint authorization token. Please complete all tasks.");
       return;
     }
@@ -1039,8 +1052,8 @@ export default function ClaimKeyPage() {
 
       const data = await res.json();
 
-      if (data.discord_required || data.discord_status) {
-        refreshDiscordMe();
+      if (data.discord_required || data.discord_status || data.checkpoints_required) {
+        refreshDiscordMe(); // e.g. free first key already used elsewhere -> switch to the tasks
       }
 
       if (data.locked_out) {
@@ -1063,6 +1076,7 @@ export default function ClaimKeyPage() {
       setAlreadyClaimed(data.already_claimed || false);
       setClaimedMessage(data.already_claimed ? data.message || null : null);
       setStep("claimed");
+      if (claimMethod === "discord_oauth") refreshDiscordMe(); // free first key is now used up
       try {
         sessionStorage.removeItem(`atom_cp_progress_${scriptSlug || "default"}`);
       } catch {}
@@ -1379,9 +1393,16 @@ export default function ClaimKeyPage() {
                           <div className="flex items-center justify-between gap-2">
                             <div className="flex items-center gap-2 text-body-sm text-success-text">
                               <CheckCircle2 className="size-4 shrink-0" />
-                              <span>
-                                Step 1 done: verified as <strong>{discordMe?.tag}</strong>. Now complete the tasks below.
-                              </span>
+                              {discordMe?.first_key_free ? (
+                                <span>
+                                  Verified as <strong>{discordMe?.tag}</strong>. Unlocking your key...
+                                </span>
+                              ) : (
+                                <span>
+                                  You&apos;re already verified as <strong>{discordMe?.tag}</strong>. Complete the tasks
+                                  below to claim this key.
+                                </span>
+                              )}
                             </div>
                             <Button variant="ghost" size="xs" onClick={signOutDiscord}>
                               Not you?
@@ -1444,7 +1465,7 @@ export default function ClaimKeyPage() {
                 )}
 
                 {/* Checkpoints: the only step in checkpoint mode; step 2 (after Discord) in Discord mode */}
-                {(claimMethod !== "discord_oauth" || discordVerified) && (
+                {(claimMethod !== "discord_oauth" || (discordVerified && !discordFreeKey)) && (
                   /* Checkpoints List */
                   <div className="space-y-2">
                     <div className="mb-1 flex items-center justify-between text-body-sm">
@@ -1616,8 +1637,32 @@ export default function ClaimKeyPage() {
                   </div>
                 )}
 
-                {/* Final Claim Section (same slider in both modes; Discord mode also needs step 1) */}
-                {claimMethod !== "discord_oauth" || discordVerified ? (
+                {/* Final Claim Section: first Discord key is claimed automatically; otherwise the slider */}
+                {claimMethod === "discord_oauth" && discordFreeKey ? (
+                  !scriptSlug ? (
+                    <Card variant="inset" className="p-4 text-center text-body-sm text-fg-muted">
+                      Pick a script above to get your key.
+                    </Card>
+                  ) : error && !loading ? (
+                    <Button
+                      variant="primary"
+                      size="lg"
+                      className="w-full"
+                      onClick={() => {
+                        autoClaimedRef.current = true;
+                        void handleClaimKey();
+                      }}
+                    >
+                      <RefreshCw />
+                      <span>Try again</span>
+                    </Button>
+                  ) : (
+                    <Card variant="inset" className="flex items-center justify-center gap-2 p-4 text-body-sm text-fg-muted">
+                      <RefreshCw className="size-4 animate-spin text-accent-text motion-reduce:animate-none" />
+                      <span>{loading ? "Allocating your key..." : "Getting your key..."}</span>
+                    </Card>
+                  )
+                ) : claimMethod !== "discord_oauth" || discordVerified ? (
                   allCheckpointsDone && claimToken ? (
                     /* Interactive Slide-to-Claim to prevent automated headless bypass bots */
                     <div className="space-y-2 pt-1">
