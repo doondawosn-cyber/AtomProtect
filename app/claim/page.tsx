@@ -256,7 +256,7 @@ export default function ClaimKeyPage() {
       { id: "3", label: "Tamper Proof", icon: "shield", color: "#10b981" },
     ],
     socials: {
-      discord: "https://discord.gg/NdrTc27GxT",
+      discord: "https://discord.gg/Ecdp5sBhcz",
       youtube: "https://youtube.com/@revile",
       twitter: "https://x.com/revile",
       github: "https://github.com/",
@@ -274,7 +274,7 @@ export default function ClaimKeyPage() {
   const [isLockedOut, setIsLockedOut] = useState(false);
 
   const [claimMethod, setClaimMethod] = useState<"checkpoints" | "discord_oauth">("checkpoints");
-  const [discordInvite, setDiscordInvite] = useState("https://discord.gg/NdrTc27GxT");
+  const [discordInvite, setDiscordInvite] = useState("https://discord.gg/Ecdp5sBhcz");
   // "Login with Discord" claim mode: who is signed in, and are they a verified member?
   const [discordMe, setDiscordMe] = useState<{
     available: boolean;

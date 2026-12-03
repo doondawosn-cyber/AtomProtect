@@ -30,7 +30,7 @@ export default async function HubPage({ params }: { params: Promise<{ slug: stri
   const discordUrl =
     settings.discord_invite_url && settings.discord_invite_url !== "https://discord.gg/"
       ? settings.discord_invite_url
-      : "https://discord.gg/NdrTc27GxT";
+      : "https://discord.gg/Ecdp5sBhcz";
 
   return (
     <div className="flex min-h-screen flex-col bg-canvas text-fg">

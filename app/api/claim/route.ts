@@ -99,7 +99,7 @@ export async function GET(req: NextRequest) {
         duration_hours: existingKey.duration_hours,
         bound_ip: existingKey.claimed_ip,
         expires_at: existingKey.expires_at,
-        discord_invite_url: settings.discord_invite_url || "https://discord.gg/NdrTc27GxT",
+        discord_invite_url: settings.discord_invite_url || "https://discord.gg/Ecdp5sBhcz",
       };
       if (isOwner) {
         return NextResponse.json({
@@ -121,7 +121,7 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({
       already_claimed: false,
-      discord_invite_url: settings.discord_invite_url || "https://discord.gg/NdrTc27GxT",
+      discord_invite_url: settings.discord_invite_url || "https://discord.gg/Ecdp5sBhcz",
     });
   } catch (err: unknown) {
     const errorMsg = publicError(err, "Error checking active key");

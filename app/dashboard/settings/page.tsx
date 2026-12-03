@@ -127,9 +127,13 @@ export default function SettingsPage() {
       if (res.ok) {
         setSaveSuccess(true);
         setTimeout(() => setSaveSuccess(false), 2500);
+      } else {
+        const data = await res.json().catch(() => ({}));
+        alert(data.error || "Failed to save settings");
       }
     } catch (err) {
       console.error(err);
+      alert("Failed to save settings");
     } finally {
       setSaving(false);
     }
@@ -207,6 +211,28 @@ export default function SettingsPage() {
         </CardBody>
       </Card>
 
+      {/* Discord server link (public) */}
+      <Card>
+        <CardHeader
+          divided
+          title="Discord server"
+          description="The invite link behind the Discord buttons on the homepage, hubs pages and key claim page."
+        />
+        <CardBody className="space-y-2">
+          <Field label="Discord invite link" htmlFor="discord-invite">
+            <Input
+              id="discord-invite"
+              value={settings.discord_invite_url}
+              onChange={(e) => setSettings({ ...settings, discord_invite_url: e.target.value })}
+              placeholder="https://discord.gg/yourcode"
+            />
+          </Field>
+          <p className="text-caption text-fg-subtle">
+            Use a permanent invite (set to never expire in Discord). Changes go live as soon as you save.
+          </p>
+        </CardBody>
+      </Card>
+
       {/* Claim method */}
       <Card>
         <CardHeader divided title="Key claim verification" />
@@ -239,14 +265,9 @@ export default function SettingsPage() {
 
           {settings.claim_method === "discord_oauth" && (
             <div className="space-y-3 border-t border-line pt-3">
-              <Field label="Discord server invite URL" htmlFor="discord-invite">
-                <Input
-                  id="discord-invite"
-                  value={settings.discord_invite_url}
-                  onChange={(e) => setSettings({ ...settings, discord_invite_url: e.target.value })}
-                  placeholder="https://discord.gg/yourserver"
-                />
-              </Field>
+              <p className="text-caption text-fg-muted">
+                Players are sent to the invite set under <strong className="text-fg">Discord server</strong> above.
+              </p>
               <div className="grid grid-cols-2 gap-3">
                 <Field label="Guild (server) ID" htmlFor="discord-guild">
                   <Input

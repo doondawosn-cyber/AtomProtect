@@ -74,7 +74,7 @@ export default async function HomePage() {
     settings.discord_invite_url !== "https://discord.gg/" &&
     settings.discord_invite_url !== "https://discord.gg/yourserver"
       ? settings.discord_invite_url
-      : "https://discord.gg/NdrTc27GxT";
+      : "https://discord.gg/Ecdp5sBhcz";
 
   return (
     <div className="flex min-h-screen flex-col bg-canvas text-fg">

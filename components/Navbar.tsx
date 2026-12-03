@@ -17,7 +17,7 @@ const navLink = cn(
   focusRing,
 );
 
-export default function Navbar({ scripts, discordUrl = "https://discord.gg/NdrTc27GxT" }: Props) {
+export default function Navbar({ scripts, discordUrl = "https://discord.gg/Ecdp5sBhcz" }: Props) {
   return (
     <header className="sticky top-0 z-40 border-b border-line bg-canvas/85 backdrop-blur-md">
       <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
