@@ -105,8 +105,10 @@ export async function GET(req: NextRequest) {
         return NextResponse.json({
           ...base,
           key: existingKey.key_string,
-          message:
-            "You have already claimed a license key for this script on your IP address. If you need another key, please join our Discord.",
+          discord_tag: discordWho?.tag,
+          message: discordWho
+            ? `Your Discord account (${discordWho.tag}) already has a key for this script. You can only have one key per script.`
+            : "You have already claimed a license key for this script on your IP address. If you need another key, please join our Discord.",
         });
       }
       return NextResponse.json({
@@ -286,9 +288,39 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: "Please select a script first." }, { status: 400 });
       }
       discordIdentity = who;
-    } else {
-      // Enforce strict Anti-Bypass checkpoint verification token
+
+      // One key per Discord account per script. Checked BEFORE asking for checkpoint proof, so
+      // someone who already has a key (from any network/device) is shown it instead of being
+      // handed a second one or sent through the tasks again.
+      const owned = await dbService.getActiveKeyForDiscord(who.id, targetScriptId);
+      if (owned) {
+        const res = NextResponse.json({
+          success: true,
+          key: owned.key_string,
+          duration_hours: owned.duration_hours,
+          bound_ip: owned.claimed_ip,
+          expires_at: owned.expires_at,
+          already_claimed: true,
+          discord_tag: who.tag,
+          message: `Your Discord account (${who.tag}) already has a key for this script. You can only have one key per script.`,
+        });
+        setClaimProof(res, req, owned.id);
+        return res;
+      }
+    }
+
+    // Checkpoints are required in BOTH modes: Discord mode is "verified Discord member AND the
+    // regular tasks", so being in the server alone doesn't hand out a key for every script.
+    {
       const { session_id, claim_token } = body;
+      if (discordIdentity && (!session_id || !claim_token)) {
+        // A signed-in, verified member who simply hasn't finished the tasks yet (or an older cached
+        // page that auto-claimed straight after Discord): not a bypass attempt, so no strike.
+        return NextResponse.json(
+          { error: "Complete the checkpoint tasks to claim your key.", checkpoints_required: true },
+          { status: 403 }
+        );
+      }
       if (!session_id || !claim_token) {
         const lockout = await dbService.recordBypassAttempt(
           ip,

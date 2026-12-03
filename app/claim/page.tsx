@@ -268,6 +268,7 @@ export default function ClaimKeyPage() {
   const [boundIp, setBoundIp] = useState<string | null>(null);
   const [expiresAt, setExpiresAt] = useState<string | null>(null);
   const [alreadyClaimed, setAlreadyClaimed] = useState(false);
+  const [claimedMessage, setClaimedMessage] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isLockedOut, setIsLockedOut] = useState(false);
@@ -344,6 +345,7 @@ export default function ClaimKeyPage() {
         setBoundIp(data.bound_ip);
         setExpiresAt(data.expires_at);
         setAlreadyClaimed(true);
+        setClaimedMessage(data.message || null);
         setStep("claimed");
         if (data.discord_invite_url) {
           setDiscordInvite(data.discord_invite_url);
@@ -504,24 +506,9 @@ export default function ClaimKeyPage() {
                 sc.name.toLowerCase() === slug.toLowerCase()
             ) || null;
         }
-        if (!target && activeOnly.length > 0) {
-          target =
-            activeOnly.find(
-              (sc: { id: string; name: string; slug: string }) =>
-                sc.slug === "rivals" || sc.slug === "atomware-hub" || sc.name.toLowerCase().includes("atom")
-            ) ||
-            activeOnly[activeOnly.length - 1] ||
-            activeOnly[0] ||
-            null;
-        }
-        if (target) {
-          setTargetScript(target);
-          if (!slug) {
-            setScriptSlug(target.slug);
-            checkAlreadyClaimed(target.slug);
-            initCheckpointSession(target.slug, cid);
-          }
-        }
+        // No script in the link: don't guess one (that silently handed out keys for a script the
+        // player didn't pick). The "Select a script" picker shows instead.
+        if (target) setTargetScript(target);
       })
       .catch(() => {});
 
@@ -543,12 +530,7 @@ export default function ClaimKeyPage() {
         if (data.checkpoints && Array.isArray(data.checkpoints) && data.checkpoints.length > 0) {
           setCheckpoints(data.checkpoints);
         }
-        if (data.script) {
-          setTargetScript(data.script);
-          if (!slug && data.script.slug) {
-            setScriptSlug(data.script.slug);
-          }
-        }
+        if (data.script && slug) setTargetScript(data.script);
       })
       .catch(() => {});
 
@@ -988,18 +970,17 @@ export default function ClaimKeyPage() {
   const allCheckpointsDone =
     checkpoints.length > 0 && checkpoints.every((cp) => completedCpIds.includes(cp.id));
 
-  // Discord mode: once the player is signed in AND a verified member, claim the key for them
-  // automatically (one shot) — no "Generate" button press. Mirrors "verify -> callback -> key".
-  const autoClaimedRef = useRef(false);
+  // Discord mode = verified Discord member AND the regular checkpoint tasks. Being verified no
+  // longer claims a key by itself; it unlocks the tasks.
+  const discordVerified = Boolean(discordMe?.signed_in && discordMe.status === "verified");
+
+  // As soon as we know who they are (and which script), show the key their Discord account
+  // already owns for it, instead of letting them do the tasks for a second one.
   useEffect(() => {
-    if (claimMethod !== "discord_oauth") return;
-    if (step === "claimed" || loading || autoClaimedRef.current) return;
-    if (!discordMe?.signed_in || discordMe.status !== "verified") return;
-    if (!scriptSlug) return; // need a target script first
-    autoClaimedRef.current = true;
-    handleClaimKey();
+    if (claimMethod !== "discord_oauth" || !discordVerified || !scriptSlug || step === "claimed") return;
+    checkAlreadyClaimed(scriptSlug);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [claimMethod, discordMe, scriptSlug, step, loading]);
+  }, [claimMethod, discordVerified, scriptSlug]);
 
   // Discord mode: once signed in but not yet a verified member, re-check membership on a timer so
   // joining + verifying in the server is detected automatically (no manual button). Stops as soon
@@ -1034,7 +1015,7 @@ export default function ClaimKeyPage() {
       return;
     }
 
-    if (claimMethod === "checkpoints" && (!sessionId || !claimToken)) {
+    if (!sessionId || !claimToken) {
       setError("Missing checkpoint authorization token. Please complete all tasks.");
       return;
     }
@@ -1080,6 +1061,7 @@ export default function ClaimKeyPage() {
       setBoundIp(data.bound_ip);
       setExpiresAt(data.expires_at);
       setAlreadyClaimed(data.already_claimed || false);
+      setClaimedMessage(data.already_claimed ? data.message || null : null);
       setStep("claimed");
       try {
         sessionStorage.removeItem(`atom_cp_progress_${scriptSlug || "default"}`);
@@ -1218,7 +1200,7 @@ export default function ClaimKeyPage() {
                   <h1 className="text-title font-semibold text-fg">License key gateway</h1>
                   <p className="text-body-sm text-fg-muted">
                     {claimMethod === "discord_oauth"
-                      ? "Join and verify in our Discord, then sign in to get your key."
+                      ? "Verify with Discord, then complete the checkpoint tasks to get your key."
                       : "Complete the checkpoint tasks below to get your key."}
                   </p>
                 </div>
@@ -1357,7 +1339,7 @@ export default function ClaimKeyPage() {
                   </Card>
                 ) : null}
 
-                {claimMethod === "discord_oauth" ? (
+                {claimMethod === "discord_oauth" && (
                   (() => {
                     const signedIn = Boolean(discordMe?.signed_in);
                     const st = discordMe?.status;
@@ -1394,11 +1376,16 @@ export default function ClaimKeyPage() {
                             </a>
                           </>
                         ) : st === "verified" ? (
-                          <div className="flex items-center gap-2 text-body-sm text-success-text">
-                            <CheckCircle2 className="size-4" />
-                            <span>
-                              Verified as <strong>{discordMe?.tag}</strong> — unlocking your key...
-                            </span>
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2 text-body-sm text-success-text">
+                              <CheckCircle2 className="size-4 shrink-0" />
+                              <span>
+                                Step 1 done: verified as <strong>{discordMe?.tag}</strong>. Now complete the tasks below.
+                              </span>
+                            </div>
+                            <Button variant="ghost" size="xs" onClick={signOutDiscord}>
+                              Not you?
+                            </Button>
                           </div>
                         ) : (
                           /* Signed in, but not a verified member yet. Show the invite and poll
@@ -1454,7 +1441,10 @@ export default function ClaimKeyPage() {
                       </Card>
                     );
                   })()
-                ) : (
+                )}
+
+                {/* Checkpoints: the only step in checkpoint mode; step 2 (after Discord) in Discord mode */}
+                {(claimMethod !== "discord_oauth" || discordVerified) && (
                   /* Checkpoints List */
                   <div className="space-y-2">
                     <div className="mb-1 flex items-center justify-between text-body-sm">
@@ -1626,8 +1616,8 @@ export default function ClaimKeyPage() {
                   </div>
                 )}
 
-                {/* Final Claim Section */}
-                {claimMethod === "checkpoints" ? (
+                {/* Final Claim Section (same slider in both modes; Discord mode also needs step 1) */}
+                {claimMethod !== "discord_oauth" || discordVerified ? (
                   allCheckpointsDone && claimToken ? (
                     /* Interactive Slide-to-Claim to prevent automated headless bypass bots */
                     <div className="space-y-2 pt-1">
@@ -1655,22 +1645,15 @@ export default function ClaimKeyPage() {
                     </Card>
                   )
                 ) : (
-                  <Button
-                    variant="primary"
-                    size="lg"
-                    onClick={handleClaimKey}
-                    disabled={loading || !discordMe?.signed_in || discordMe?.status !== "verified"}
-                    className="w-full"
-                  >
-                    {loading ? (
-                      <span>Allocating key from pool...</span>
-                    ) : (
-                      <>
-                        <span>Generate license key</span>
-                        <ArrowRight />
-                      </>
-                    )}
-                  </Button>
+                  <Card variant="inset" className="space-y-1 p-4 text-center">
+                    <div className="flex items-center justify-center gap-2 text-body-sm font-medium text-fg-muted">
+                      <Lock className="size-3.5 text-fg-subtle" />
+                      <span>Tasks locked</span>
+                    </div>
+                    <p className="text-caption text-fg-subtle">
+                      Verify with Discord first. The checkpoint tasks unlock right after.
+                    </p>
+                  </Card>
                 )}
               </div>
             )}
@@ -1685,7 +1668,7 @@ export default function ClaimKeyPage() {
                   title={alreadyClaimed ? "You already have a key" : "License key generated"}
                 >
                   {alreadyClaimed
-                    ? "Your IP already has an active key. Copy it into your script."
+                    ? claimedMessage || "You already have an active key for this script. Copy it into your script."
                     : "Your key has been allocated and cryptographically bound to your IP."}
                 </Alert>
 
