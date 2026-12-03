@@ -490,7 +490,7 @@ export default function CheckpointsPage() {
                 <div className="flex items-center gap-1.5 bg-surface border border-accent/40 rounded-lg p-1.5 px-2 font-data text-micro text-accent-text justify-between">
                   <span className="truncate select-all">
                     {(() => {
-                      const base = typeof window !== "undefined" ? window.location.origin : "https://atomprotect.vercel.app";
+                      const base = typeof window !== "undefined" ? window.location.origin : "https://www.atomprotect.app";
                       const selScript = scripts.find((s) => s.id === cpScriptId);
                       return selScript && cpScriptId !== "all"
                         ? `${base}/claim?script=${selScript.slug}&token={TOKEN}`

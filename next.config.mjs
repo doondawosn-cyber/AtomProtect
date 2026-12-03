@@ -2,6 +2,22 @@
 const nextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
+  // The site moved from atomprotect.vercel.app to www.atomprotect.app. Old links (e.g. Work.ink
+  // destination URLs returning players to /claim?token=...) still land on the old host, where the
+  // player has no checkpoint progress or Discord sign-in (both are stored per domain). Send page
+  // visits to the real domain, keeping the path and query (Next passes the query through).
+  // /api/* is left alone on purpose: in-game loadstrings point at the old host and executors
+  // don't reliably follow redirects (POSTs especially).
+  async redirects() {
+    return [
+      {
+        source: "/:path((?!api/|_next/).*)",
+        has: [{ type: "host", value: "atomprotect.vercel.app" }],
+        destination: "https://www.atomprotect.app/:path",
+        permanent: false,
+      },
+    ];
+  },
   // CORS is handled per-request in proxy.ts (allowlist) — no blanket wildcard here.
   // Baseline security headers for the dashboard and public pages.
   async headers() {
