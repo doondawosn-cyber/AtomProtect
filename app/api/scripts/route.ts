@@ -54,13 +54,19 @@ export async function POST(req: NextRequest) {
     let cleanSlug = (slug || name.toLowerCase().replace(/[^a-z0-9_-]/g, "-")).trim();
 
     // If updating an existing script by id, lock the slug so loadstring NEVER resets
+    let existing: Awaited<ReturnType<typeof dbService.getScripts>>[number] | undefined;
     if (body.id) {
       const allScripts = await dbService.getScripts();
-      const existing = allScripts.find((s) => s.id === body.id);
+      existing = allScripts.find((s) => s.id === body.id);
       if (existing && existing.slug) {
         cleanSlug = existing.slug;
       }
     }
+    // On an edit, any field the request leaves out keeps its stored value. Previously an edit reset
+    // them: the GitHub token (which the dashboard never receives, so never sends back) was wiped,
+    // hub scripts lost their hub, and disabled / maintenance scripts were switched back on.
+    const keep = <T,>(value: T | undefined, stored: T | undefined, fallback: T): T =>
+      value !== undefined ? value : stored !== undefined ? stored : fallback;
 
     let validConfigId = null;
     if (loader_config_id && typeof loader_config_id === "string" && loader_config_id.trim().length > 0) {
@@ -104,6 +110,7 @@ export async function POST(req: NextRequest) {
     };
 
     const script = await dbService.saveScript({
+      ...(existing || {}),
       id: body.id || undefined,
       name,
       slug: cleanSlug,
@@ -112,17 +119,17 @@ export async function POST(req: NextRequest) {
       loader_config_id: validConfigId,
       watermark_text: watermark_text || name,
       show_watermark: show_watermark !== false,
-      is_active: true,
-      use_auth: body.use_auth !== false,
-      is_maintenance: body.is_maintenance === true,
-      maintenance_message: body.maintenance_message || null,
-      github_repo: body.github_repo || null,
-      github_branch: body.github_branch || 'main',
-      github_directory: body.github_directory || '',
-      github_token: body.github_token || null,
-      github_auto_pull: body.github_auto_pull === true,
-      github_last_commit: body.github_last_commit || null,
-      github_last_pulled_at: body.github_last_pulled_at || null,
+      is_active: keep<boolean>(body.is_active, existing?.is_active, true) !== false,
+      use_auth: keep<boolean>(body.use_auth, existing?.use_auth, true) !== false,
+      is_maintenance: keep<boolean>(body.is_maintenance, existing?.is_maintenance, false) === true,
+      maintenance_message: keep(body.maintenance_message, existing?.maintenance_message, null) || null,
+      github_repo: keep(body.github_repo, existing?.github_repo, null) || null,
+      github_branch: keep(body.github_branch, existing?.github_branch, "main") || "main",
+      github_directory: keep(body.github_directory, existing?.github_directory, "") || "",
+      github_token: keep(body.github_token, existing?.github_token, null) || null,
+      github_auto_pull: keep<boolean>(body.github_auto_pull, existing?.github_auto_pull, false) === true,
+      github_last_commit: keep(body.github_last_commit, existing?.github_last_commit, null) || null,
+      github_last_pulled_at: keep(body.github_last_pulled_at, existing?.github_last_pulled_at, null) || null,
       is_obfuscated: true,
       obfuscated_at: new Date().toISOString(),
       obfuscation_stats: stats,

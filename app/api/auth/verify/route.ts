@@ -7,9 +7,10 @@ import { wrapPolymorphicLuau } from "@/lib/polymorphic";
 import { getObfuscatedHubUI, getHubScriptPayload } from "@/lib/hub-delivery";
 import { syncScriptFromGitHub } from "@/lib/github-sync";
 import { sendExecutionWebhook } from "@/lib/discord-webhook";
-import { getClientIp, normalizeIp, getClientGeo } from "@/lib/ip";
+import { getClientIp, normalizeIp, getClientGeo, requestBaseUrl } from "@/lib/ip";
 import { encryptSessionPayload } from "@/lib/crypto-util";
 import { adminAlert } from "@/lib/alerts";
+import { isPrivateIp, lookupIpIntel } from "@/lib/ip-intel";
 
 /** Newest owner-written changelog for the script, shaped for the loader. Never throws (missing table => undefined). */
 async function changelogForClient(scriptId: string | undefined) {
@@ -121,26 +122,10 @@ async function verifyRobloxIdentity(
 }
 
 async function lookupIsp(ip: string): Promise<string> {
-  if (ip === "127.0.0.1" || ip === "::1" || ip.startsWith("192.168.") || ip.startsWith("10.")) {
-    return "Localhost / Private Network";
-  }
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 1200);
-    const res = await fetch(`http://ip-api.com/json/${ip}?fields=isp,org`, {
-      signal: controller.signal,
-      cache: "force-cache",
-      next: { revalidate: 3600 },
-    });
-    clearTimeout(timer);
-    if (res.ok) {
-      const data = await res.json();
-      return data.isp || data.org || "Generic ISP";
-    }
-  } catch {
-    // ignore
-  }
-  return "Generic ISP";
+  if (isPrivateIp(ip)) return "Localhost / Private Network";
+  // HTTPS lookup, cached in memory (was plain-HTTP ip-api.com).
+  const intel = await lookupIpIntel(ip);
+  return intel?.isp || "Generic ISP";
 }
 
 // Failed-key probe thresholds (counted in Postgres via dbService.rateLimit)
@@ -528,6 +513,62 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    // 7. Fetch Script if not already resolved
+    if (!script) {
+      if (keyRecord.script_id && keyRecord.script_id !== "all") {
+        const allScripts = await dbService.getScriptsLite();
+        const meta = allScripts.find((s) => s.id === keyRecord.script_id) || null;
+        // Full record (modules etc.) is needed below; fetch it by indexed slug (cached).
+        script = meta ? (await dbService.getScriptBySlug(meta.slug)) || meta : null;
+      }
+      if (script) {
+        targetScriptName = script.name;
+        targetScriptId = script.id;
+        if (!webhookEnabled || !webhookUrl) {
+          const wh = await resolveWebhook(script);
+          webhookEnabled = wh.enabled;
+          webhookUrl = wh.url;
+        }
+      }
+    }
+
+    if (!script) {
+      if (!isStaff) await logAndNotifyFailure("Script Not Found: Missing target script.");
+      return NextResponse.json({ error: "Script payload not found." }, { status: 404 });
+    }
+
+    // 7b. Script-Specific Key Isolation: Ensure key claimed for Script A cannot be used on Script B (unless assigned to "all")
+    if (keyRecord.script_id && keyRecord.script_id !== "all" && script.id && keyRecord.script_id !== script.id) {
+      const allScripts = await dbService.getScriptsLite();
+      const claimedForScript = allScripts.find((s) => s.id === keyRecord.script_id);
+      const claimedForName = claimedForScript ? claimedForScript.name : "another script";
+      const reason = "Script Mismatch (Key claimed for different script)";
+      if (!isStaff) await logAndNotifyFailure(reason);
+      return NextResponse.json(
+        {
+          error: `Script Mismatch! This key was claimed specifically for "${claimedForName}" and cannot be used for "${script.name}".`,
+        },
+        { status: 403 }
+      );
+    }
+
+    // 7b2. Disabled scripts (the app's "Disabled" switch / an inactive hub) don't run, the same rule
+    // the hub launch route already applies. Staff review keys still work so the owner can test.
+    if (script.is_active === false && !isStaff) {
+      await logAndNotifyFailure("Script Disabled: Script is switched off");
+      return NextResponse.json({ error: "This script is currently disabled." }, { status: 403 });
+    }
+
+    // 7c. Maintenance Mode Kill-Switch: Block access unless using staff review key
+    if (script.is_maintenance && !isStaff) {
+      const mMsg = script.maintenance_message || "This script is currently under scheduled maintenance. Please check our Discord for updates.";
+      await logAndNotifyFailure("Maintenance Mode: Script under maintenance");
+      return NextResponse.json({ error: mMsg }, { status: 403 });
+    }
+
+    // Key activation, expiry and the device lock run only AFTER the script, script-isolation,
+    // disabled and maintenance checks, so a request that is refused anyway never binds the key
+    // to a device or IP (it used to: e.g. a key run on the wrong script got locked to that device).
     if (!isStaff && keyRecord.status === "unclaimed") {
       // Paid lifetime keys are given directly to buyers and do not require claiming via the website
       if (keyRecord.duration_hours === null || keyRecord.duration_hours === undefined) {
@@ -635,55 +676,7 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // 7. Fetch Script if not already resolved
-    if (!script) {
-      if (keyRecord.script_id && keyRecord.script_id !== "all") {
-        const allScripts = await dbService.getScriptsLite();
-        const meta = allScripts.find((s) => s.id === keyRecord.script_id) || null;
-        // Full record (modules etc.) is needed below; fetch it by indexed slug (cached).
-        script = meta ? (await dbService.getScriptBySlug(meta.slug)) || meta : null;
-      }
-      if (script) {
-        targetScriptName = script.name;
-        targetScriptId = script.id;
-        if (!webhookEnabled || !webhookUrl) {
-          const wh = await resolveWebhook(script);
-          webhookEnabled = wh.enabled;
-          webhookUrl = wh.url;
-        }
-      }
-    }
-
-    if (!script) {
-      if (!isStaff) await logAndNotifyFailure("Script Not Found: Missing target script.");
-      return NextResponse.json({ error: "Script payload not found." }, { status: 404 });
-    }
-
-    // 7b. Script-Specific Key Isolation: Ensure key claimed for Script A cannot be used on Script B (unless assigned to "all")
-    if (keyRecord.script_id && keyRecord.script_id !== "all" && script.id && keyRecord.script_id !== script.id) {
-      const allScripts = await dbService.getScriptsLite();
-      const claimedForScript = allScripts.find((s) => s.id === keyRecord.script_id);
-      const claimedForName = claimedForScript ? claimedForScript.name : "another script";
-      const reason = "Script Mismatch (Key claimed for different script)";
-      if (!isStaff) await logAndNotifyFailure(reason);
-      return NextResponse.json(
-        {
-          error: `Script Mismatch! This key was claimed specifically for "${claimedForName}" and cannot be used for "${script.name}".`,
-        },
-        { status: 403 }
-      );
-    }
-
-    // 7c. Maintenance Mode Kill-Switch: Block access unless using staff review key
-    if (script.is_maintenance && !isStaff) {
-      const mMsg = script.maintenance_message || "This script is currently under scheduled maintenance. Please check our Discord for updates.";
-      await logAndNotifyFailure("Maintenance Mode: Script under maintenance");
-      return NextResponse.json({ error: mMsg }, { status: 403 });
-    }
-
-    const protocol = req.headers.get("x-forwarded-proto") || "http";
-    const host = req.headers.get("host") || "localhost:3000";
-    const baseUrl = `${protocol}://${host}`;
+    const baseUrl = requestBaseUrl(req);
 
     // 8. STAFF REVIEW KEY FAST-PATH:
     // Completely lifetime, zero user PII, anonymous staff review session tracking

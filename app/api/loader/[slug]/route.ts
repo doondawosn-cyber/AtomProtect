@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { dbService } from "@/lib/store";
 import { generateLuaLoader } from "@/lib/lua-generator";
 import { bundleModularScript } from "@/lib/module-bundler";
-import { getClientIp } from "@/lib/ip";
+import { getClientIp, requestBaseUrl } from "@/lib/ip";
 import { wrapPolymorphicLuau } from "@/lib/polymorphic";
 import { syncScriptFromGitHub } from "@/lib/github-sync";
 import { obfuscateLuauVM, verifyLuauBytecode } from "@/lib/obfuscator";
@@ -295,7 +295,7 @@ function renderProtectedPage(slug: string, scriptName: string): string {
       </div>
       <div class="info-item">
         <span class="bullet">🔑</span>
-        <div><strong>License Required:</strong> You must claim a valid license key bound to your IP address to run this script in-game.</div>
+        <div><strong>License Required:</strong> You need a license key for this script. It locks to the first device that runs it.</div>
       </div>
     </div>
 
@@ -393,9 +393,7 @@ export async function GET(
   }
 
   // Determine host baseUrl
-  const protocol = req.headers.get("x-forwarded-proto") || "http";
-  const host = req.headers.get("host") || "localhost:3000";
-  const baseUrl = `${protocol}://${host}`;
+  const baseUrl = requestBaseUrl(req);
 
   // Check Maintenance Kill-Switch
   if (script.is_maintenance) {

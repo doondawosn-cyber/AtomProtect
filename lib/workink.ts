@@ -22,11 +22,13 @@ export async function verifyWorkinkToken(
   }
 
   const apiKey = process.env.WORKINK_API_KEY;
+  // WORKINK_API_BASE exists only so tests can point at a local mock; production uses work.ink.
+  const apiBase = (process.env.WORKINK_API_BASE || "https://work.ink").replace(/\/+$/, "");
 
   try {
     const endpoint = apiKey
-      ? `https://work.ink/_api/v2/token/verify/${encodeURIComponent(cleanToken)}?deleteToken=1`
-      : `https://work.ink/_api/v2/token/isValid/${encodeURIComponent(cleanToken)}?deleteToken=1`;
+      ? `${apiBase}/_api/v2/token/verify/${encodeURIComponent(cleanToken)}?deleteToken=1`
+      : `${apiBase}/_api/v2/token/isValid/${encodeURIComponent(cleanToken)}?deleteToken=1`;
 
     const headers: Record<string, string> = {
       "User-Agent": "AtomProtect-KeySystem/2.0",
@@ -43,10 +45,14 @@ export async function verifyWorkinkToken(
       cache: "no-store",
     });
 
-    // If authenticated endpoint returned 401 or 403, fallback to isValid endpoint
-    if (!res.ok && apiKey) {
+    // Fall back to the public isValid endpoint ONLY when our API key itself was refused (401/403).
+    // It used to fall back on ANY non-2xx answer, so a token the authenticated endpoint had just
+    // rejected (404/400: invalid, consumed, or not one of our links) got a second chance at the
+    // weaker public check.
+    if (apiKey && (res.status === 401 || res.status === 403)) {
+      console.error("[Work.ink] WORKINK_API_KEY was refused (HTTP " + res.status + "); using the public isValid check.");
       res = await fetch(
-        `https://work.ink/_api/v2/token/isValid/${encodeURIComponent(cleanToken)}?deleteToken=1`,
+        `${apiBase}/_api/v2/token/isValid/${encodeURIComponent(cleanToken)}?deleteToken=1`,
         {
           method: "GET",
           headers: { "Accept": "application/json" },

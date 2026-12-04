@@ -90,6 +90,21 @@ export function getClientIp(req: NextRequest): string {
   return "127.0.0.1";
 }
 
+/**
+ * The public origin of this request (e.g. "https://www.atomprotect.app"), for URLs that get baked
+ * into generated Lua. The Host / X-Forwarded-Proto headers are client-controlled when the app is
+ * reachable directly, and they used to be pasted verbatim into Lua string literals (a quote in the
+ * Host header broke out of the string) and into cache keys (one obfuscation run + cache entry per
+ * made-up host). Anything that isn't a plain hostname[:port] falls back to the URL Next parsed.
+ */
+export function requestBaseUrl(req: NextRequest): string {
+  const fwdProto = (req.headers.get("x-forwarded-proto") || "").split(",")[0].trim().toLowerCase();
+  const proto = fwdProto === "https" || fwdProto === "http" ? fwdProto : req.nextUrl.protocol.replace(":", "") || "https";
+  const host = (req.headers.get("host") || "").trim().toLowerCase();
+  if (/^[a-z0-9.-]{1,253}(:\d{1,5})?$/.test(host)) return `${proto}://${host}`;
+  return req.nextUrl.origin;
+}
+
 export interface ClientGeoInfo {
   country?: string | null;
   city?: string | null;

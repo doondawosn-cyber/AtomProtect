@@ -1,9 +1,9 @@
-﻿// app/api/auth/probe/route.ts
+// app/api/auth/probe/route.ts
 import { NextRequest, NextResponse } from "next/server";
 import { publicError } from "@/lib/http-errors";
 import { dbService } from "@/lib/store";
 import { generateLuaLoader } from "@/lib/lua-generator";
-import { getClientIp, normalizeIp } from "@/lib/ip";
+import { getClientIp, normalizeIp, requestBaseUrl } from "@/lib/ip";
 import { wrapPolymorphicLuau } from "@/lib/polymorphic";
 import { obfuscateLuauVM, verifyLuauBytecode } from "@/lib/obfuscator";
 import crypto from "crypto";
@@ -222,9 +222,7 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Script not found." }, { status: 404 });
     }
 
-    const protocol = req.headers.get("x-forwarded-proto") || "http";
-    const host = req.headers.get("host") || "localhost:3000";
-    const baseUrl = `${protocol}://${host}`;
+    const baseUrl = requestBaseUrl(req);
 
     const loaderConfigId = script ? script.loader_config_id : hub?.loader_config_id;
     let loaderConfig = null;

@@ -40,7 +40,7 @@ Status legend: **FIXED (code)** = changed in this working tree · **FIXED (schem
 | 18 | `github_token` (per-script GitHub PAT) stored and returned to the dashboard in plaintext. | **OPEN**: encrypt at rest (AES-GCM with an env key) and never return it to the browser. |
 | 19 | Unauthenticated write endpoints (`loader-ping`, `telemetry/errors`) could be used to bloat the DB. | **FIXED (code)**: rate limits + size caps. |
 | 20 | Public `GET /api/scripts` loaded every script's multi-MB payload for anonymous callers (DoS amplifier). | **FIXED (code)**: metadata-only for non-admins. |
-| 21 | VPN/ISP lookup calls `http://ip-api.com` (plain HTTP, free tier 45 req/min, fails open) on the request path, sending visitor IPs to a third party. | **OPEN**: use a paid/HTTPS provider and cache results. |
+| 21 | VPN/ISP lookup calls `http://ip-api.com` (plain HTTP, free tier 45 req/min, fails open) on the request path, sending visitor IPs to a third party. | **FIXED**: `lib/ip-intel.ts` uses HTTPS only (ip-api Pro with `IPAPI_PRO_KEY`, else ipapi.is), 2s timeout, 6h in-memory cache, still fails open. |
 | 22 | CORS `*` on every API route, including admin routes (token-based, so not directly exploitable). | **FIXED (code)**: wildcard removed; same-origin + `ALLOWED_ORIGINS` allowlist, plus baseline security headers (HSTS, nosniff, referrer policy, frame protection). |
 | 23 | `avatar-proxy` followed redirects, allowed plain http and had no size/type cap. | **FIXED (code)**: https only, no redirects, image content-types only, 2 MB cap, sandboxing CSP. |
 | 24 | `lib/store.ts` keeps a second "local JSON DB" next to Supabase and merges the two (stale/divergent state, extra FS work). | **OPEN**: remove after migration; make Supabase the only source of truth. |

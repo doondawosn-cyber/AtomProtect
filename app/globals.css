@@ -47,6 +47,12 @@
   --danger-solid: 201 60 56;    /* #c93c38  destructive button fill (4.9:1 w/ white) */
   --danger-solid-hover: 214 69 65; /* #d64541 */
 
+  /* Homepage "reactor pool" palette (marketing only, never dashboard UI) */
+  --pool: 7 16 33;              /* #071021  deep reactor water */
+  --shield: 13 24 48;           /* #0d1830  shielding panels */
+  --core: 200 220 255;          /* #c8dcff  Cherenkov core, the hottest glow */
+  --lead: 138 151 176;          /* #8a97b0  muted text on pool */
+
   /* Legacy (@deprecated, used by un-migrated pages; values unchanged) */
   --background: #070709;
   --foreground: #f1f5f9;
@@ -80,6 +86,20 @@ body {
     font-variant-numeric: tabular-nums slashed-zero;
     font-feature-settings: "zero" 1, "tnum" 1;
   }
+}
+
+/* Homepage: Cherenkov glow pooled behind the hero panel. */
+.bg-cherenkov {
+  background:
+    radial-gradient(60% 55% at 72% 42%, rgb(var(--accent) / 0.22), transparent 70%),
+    radial-gradient(35% 30% at 72% 42%, rgb(var(--core) / 0.10), transparent 70%),
+    rgb(var(--pool));
+}
+
+/* The scan line that sweeps the hero code panel. */
+.scanline {
+  background: linear-gradient(to bottom, transparent, rgb(var(--core) / 0.55) 48%, rgb(var(--accent)) 50%, rgb(var(--core) / 0.55) 52%, transparent);
+  box-shadow: 0 0 24px 6px rgb(var(--accent) / 0.35);
 }
 
 /* Micro-dot matrix pattern (marketing backgrounds) */

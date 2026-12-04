@@ -57,16 +57,28 @@ export async function POST(req: NextRequest) {
     // ACTION: START SESSION
     if (action === "start") {
       const { script_slug, script_id } = body;
-      let targetScriptId = script_id || "";
+      const allScripts = await dbService.getScriptsLite();
+      const active = allScripts.filter((s) => s.is_active !== false);
+      let targetScriptId = "";
 
-      if (!targetScriptId && script_slug) {
+      // SECURITY: the session's script is baked into every signed token (and finally the claim
+      // token), so it must be a real, active script. A raw client value like "all" or a made-up id
+      // used to be accepted verbatim.
+      if (typeof script_id === "string" && script_id) {
+        const match = active.find((s) => s.id === script_id || s.slug === script_id);
+        if (!match) {
+          return NextResponse.json({ success: false, error: "Unknown script." }, { status: 400 });
+        }
+        targetScriptId = match.id;
+      } else if (typeof script_slug === "string" && script_slug) {
         const script = await dbService.getScriptMetaBySlug(script_slug);
-        if (script) targetScriptId = script.id;
+        if (!script || script.is_active === false) {
+          return NextResponse.json({ success: false, error: "Unknown script." }, { status: 400 });
+        }
+        targetScriptId = script.id;
       }
 
       if (!targetScriptId) {
-        const allScripts = await dbService.getScriptsLite();
-        const active = allScripts.filter((s) => s.is_active !== false);
         const preferred =
           active.find((s) => s.slug === "rivals" || s.slug === "atomware-hub" || s.name.toLowerCase().includes("atom")) ||
           active[active.length - 1] ||
@@ -234,16 +246,32 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      // Record step progress or completion
-      if (result.success) {
-        // Record against the server-signed session id / step index (not client-supplied values) so
-        // the ordering check in start_step can rely on it.
-        const stepMeta = { stepIndex: result.step, sessionId: result.sid };
-        if (result.allCompleted) {
-          await dbService.recordCheckpoint("completed", ip, script_id || undefined, stepMeta);
-        } else {
-          await dbService.recordCheckpoint("step_completed", ip, script_id || undefined, stepMeta);
+      // SECURITY: an active step token used to be verifiable any number of times for 45 minutes,
+      // so one finished run of the last step could mint a fresh claim token on every call. Each
+      // active step token is now single-use (cross-instance via consumeNonce). A repeat of a
+      // middle step is harmless and answered idempotently; a repeat of the last step is refused.
+      const tokenSig = targetToken.split(".")[1] || targetToken;
+      const firstUse = await dbService.consumeNonce(`cp_active:${tokenSig}`, 50 * 60);
+      if (!firstUse) {
+        if (result.isLastStep) {
+          return NextResponse.json(
+            { success: false, already_verified: true, error: "This step was already verified. Use the claim button to get your key." },
+            { status: 409 }
+          );
         }
+        const { claimToken: _unused, ...repeat } = result;
+        void _unused;
+        return NextResponse.json({ ...repeat, already_verified: true });
+      }
+
+      // Record step progress or completion against the server-signed session id / step index /
+      // script (not client-supplied values) so the ordering check in start_step can rely on it.
+      // The final step also counts as completed so the ordering check holds for every step.
+      const stepMeta = { stepIndex: result.step, sessionId: result.sid };
+      const loggedScript = result.scriptId && result.scriptId !== "all" ? result.scriptId : undefined;
+      await dbService.recordCheckpoint("step_completed", ip, loggedScript, stepMeta);
+      if (result.allCompleted) {
+        await dbService.recordCheckpoint("completed", ip, loggedScript, stepMeta);
       }
 
       return NextResponse.json({
@@ -272,10 +300,18 @@ export async function POST(req: NextRequest) {
           { status: 400 }
         );
       }
-      let resolvedScriptId: string = typeof script_id === "string" ? script_id : "";
-      if (resolvedScriptId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(resolvedScriptId)) {
-        const sc = await dbService.getScriptMetaBySlug(resolvedScriptId);
-        resolvedScriptId = sc ? sc.id : "";
+      // SECURITY: the script comes from the session's own "started" record, never from the request.
+      // Taking it from the body let a player finish a cheap step in one script's session and then
+      // credit that progress against a different script (skipping its earlier steps), or pass an
+      // unknown script and get an unscoped ("all") claim token.
+      void script_id;
+      const sessionInfo = await dbService.getCheckpointSessionInfo(sessionId);
+      const resolvedScriptId = sessionInfo?.script_id && sessionInfo.script_id !== "all" ? sessionInfo.script_id : "";
+      if (!resolvedScriptId) {
+        return NextResponse.json(
+          { success: false, error: "Checkpoint session not found. Please reload the claim page and start again." },
+          { status: 400 }
+        );
       }
       const configuredSteps = await dbService.getCheckpoints(resolvedScriptId || undefined);
       const serverTotal = Math.max(1, configuredSteps.length);
@@ -313,6 +349,43 @@ export async function POST(req: NextRequest) {
           },
           { status: 400 }
         );
+      }
+
+      // The token must come from THIS step's Work.ink link. Work.ink reports which link a token was
+      // issued for (info.linkId); without this check any completion of any of your links passed
+      // any Work.ink step, so players could repeat the shortest link for every step.
+      // The step's link id is learned from its first verified completion (or set in the dashboard).
+      const tokenLinkId = Number(workinkResult.linkId);
+      if (Number.isSafeInteger(tokenLinkId) && tokenLinkId > 0) {
+        const bound = stepCp.workink_link_id ? Number(stepCp.workink_link_id) : 0;
+        const wrongLink = () =>
+          NextResponse.json(
+            {
+              success: false,
+              wrong_link: true,
+              error: `That Work.ink task belongs to a different step. Open step ${requestedStep + 1} ("${stepCp.title}") from this page and complete it.`,
+            },
+            { status: 400 }
+          );
+        if (bound) {
+          if (bound !== tokenLinkId) return wrongLink();
+        } else {
+          // Not linked yet. Refuse a link that already belongs to another step of this script,
+          // otherwise record this link as the step's own.
+          const usedElsewhere = configuredSteps.some(
+            // (two steps that deliberately use the same Work.ink URL may share a link)
+            (cp, i) => i !== requestedStep && cp.url !== stepCp.url && Number(cp.workink_link_id) === tokenLinkId
+          );
+          if (usedElsewhere) return wrongLink();
+          const claimed = await dbService.claimCheckpointWorkinkLink(stepCp.id, tokenLinkId);
+          if (claimed === "taken") {
+            // Another request linked it a moment ago: re-check against the stored value.
+            const fresh = (await dbService.getAllCheckpoints()).find((cp) => cp.id === stepCp.id);
+            if (fresh?.workink_link_id && Number(fresh.workink_link_id) !== tokenLinkId) return wrongLink();
+          }
+        }
+      } else {
+        console.warn("[Work.ink] Verified token carried no linkId; link check skipped for step", requestedStep + 1);
       }
 
       const currentStep = requestedStep;

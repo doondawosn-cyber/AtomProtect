@@ -3,12 +3,11 @@
 // Automatically loaded after successful authentication for every script.
 
 import { NextRequest, NextResponse } from "next/server";
+import { requestBaseUrl } from "@/lib/ip";
 import { getCustomizedChatroomWidget } from "@/lib/chatroom-widget-source";
 
 export async function GET(req: NextRequest) {
-  const protocol = req.headers.get("x-forwarded-proto") || "http";
-  const host = req.headers.get("host") || "localhost:3000";
-  const baseUrl = `${protocol}://${host}`;
+  const baseUrl = requestBaseUrl(req);
 
   const customizedSrc = getCustomizedChatroomWidget(baseUrl);
 

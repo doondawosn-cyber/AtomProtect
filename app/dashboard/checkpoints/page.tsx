@@ -47,6 +47,7 @@ export default function CheckpointsPage() {
   const [cpDuration, setCpDuration] = useState<number>(5);
   const [cpOrder, setCpOrder] = useState<number>(1);
   const [isWorkinkType, setIsWorkinkType] = useState<boolean>(false);
+  const [cpLinkId, setCpLinkId] = useState<string>("");
   const [destinationCopied, setDestinationCopied] = useState<boolean>(false);
   const [savingCheckpoint, setSavingCheckpoint] = useState(false);
   const [checkpointError, setCheckpointError] = useState<string | null>(null);
@@ -212,6 +213,7 @@ export default function CheckpointsPage() {
     setCpUrl("");
     setCpDuration(5);
     setIsWorkinkType(false);
+    setCpLinkId("");
     setCpOrder(countForScript(filterScript) + 1);
     setCheckpointError(null);
   };
@@ -225,6 +227,7 @@ export default function CheckpointsPage() {
     setCpOrder(nextOrder);
     setCpTitle(`Work.ink Task #${nextOrder}`);
     setCpUrl("");
+    setCpLinkId("");
     setCheckpointError(null);
   };
 
@@ -237,6 +240,7 @@ export default function CheckpointsPage() {
     setIsWorkinkType(isWk);
     setCpDuration(isWk ? 0 : cp.duration_seconds || 5);
     setCpOrder(cp.order || 1);
+    setCpLinkId(cp.workink_link_id ? String(cp.workink_link_id) : "");
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
@@ -265,6 +269,8 @@ export default function CheckpointsPage() {
           url: cpUrl.trim(),
           duration_seconds: (isWorkinkType || cpUrl.includes("work.ink")) ? 0 : cpDuration,
           order: cpOrder,
+          // Blank = learn it from the first completed task.
+          ...(isWorkinkType || cpUrl.includes("work.ink") ? { workink_link_id: cpLinkId.trim() === "" ? null : cpLinkId.trim() } : {}),
         }),
       });
 
@@ -629,6 +635,26 @@ export default function CheckpointsPage() {
                 </div>
               </div>
 
+              {isWorkinkType && (
+                <div>
+                  <label className="block text-fg font-semibold mb-1" htmlFor="cp-link-id">
+                    Work.ink link ID <span className="font-normal text-fg-subtle">(optional)</span>
+                  </label>
+                  <input
+                    id="cp-link-id"
+                    inputMode="numeric"
+                    value={cpLinkId}
+                    onChange={(e) => setCpLinkId(e.target.value.replace(/[^0-9]/g, ""))}
+                    placeholder="Fills in by itself"
+                    className="w-full bg-surface border border-line-strong rounded-lg px-3 py-2 text-fg font-data outline-none focus:border-accent"
+                  />
+                  <p className="text-micro text-fg-subtle mt-0.5">
+                    Only tasks from this Work.ink link complete this step. Leave it blank and it&apos;s filled in from the first
+                    completed task. Clear it if you swap the step to a different Work.ink link.
+                  </p>
+                </div>
+              )}
+
               <button
                 type="submit"
                 disabled={savingCheckpoint}
@@ -700,6 +726,27 @@ export default function CheckpointsPage() {
                 {filteredCheckpoints.map((cp, idx) => {
                   const boundScript = scripts.find((s) => s.id === cp.script_id);
                   const isWk = cp.duration_seconds === 0 || cp.url.includes("work.ink");
+                  // Link health: anything here stops players from finishing this step.
+                  const problems: string[] = [];
+                  let wkHost = "";
+                  try { wkHost = new URL(cp.url).hostname.toLowerCase(); } catch {}
+                  if (cp.script_id && cp.script_id !== "all" && !boundScript) {
+                    problems.push("Its script was deleted, so no one sees this step. Delete it or move it to a script.");
+                  }
+                  if (isWk && !/(^|\.)work\.ink$/.test(wkHost) && !/(^|\.)workink\.net$/.test(wkHost)) {
+                    problems.push("This is a Work.ink step but the link isn't a work.ink link, so it can never be completed.");
+                  }
+                  const sameSet = checkpoints.filter((o) => (o.script_id || "all") === (cp.script_id || "all"));
+                  if (sameSet.some((o) => o.id !== cp.id && (o.order || 0) === (cp.order || 0))) {
+                    problems.push(`Another step in this set also uses step number ${cp.order}. Give each step its own number.`);
+                  }
+                  if (
+                    isWk &&
+                    cp.workink_link_id &&
+                    sameSet.some((o) => o.id !== cp.id && o.url !== cp.url && Number(o.workink_link_id) === Number(cp.workink_link_id))
+                  ) {
+                    problems.push("Another Work.ink step here is linked to the same Work.ink link ID. Clear the wrong one.");
+                  }
                   return (
                     <div
                       key={cp.id}
@@ -725,14 +772,20 @@ export default function CheckpointsPage() {
                                   : "bg-accent/10 text-accent-text border border-accent/20"
                               }`}
                             >
-                              {boundScript ? boundScript.name : "Global (All Scripts)"}
+                              {boundScript ? boundScript.name : cp.script_id && cp.script_id !== "all" ? "Deleted script" : "Global (All Scripts)"}
                             </span>
                           </div>
+                          {problems.map((msg) => (
+                            <p key={msg} className="mt-1 flex items-start gap-1.5 text-micro text-danger-text">
+                              <AlertCircle className="mt-0.5 h-3 w-3 flex-shrink-0" />
+                              <span>{msg}</span>
+                            </p>
+                          ))}
                           <div className="flex items-center gap-3 text-micro text-fg-muted mt-1 truncate">
                             {isWk ? (
                               <span className="flex items-center gap-1.5 font-data text-accent-text font-semibold text-micro px-2 py-0.5 rounded bg-accent/10 border border-accent/30">
                                 <WorkinkLogo className="w-3.5 h-3.5 flex-shrink-0" />
-                                Work.ink (No Timer • API Verified)
+                                {cp.workink_link_id ? `Work.ink link #${cp.workink_link_id}` : "Work.ink (links on first completion)"}
                               </span>
                             ) : (
                               <span className="flex items-center gap-1 font-data text-success-text text-micro">

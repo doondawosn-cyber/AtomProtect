@@ -484,7 +484,7 @@ CREATE TABLE IF NOT EXISTS public.system_settings (
     chatroom_cooldown_seconds INTEGER NOT NULL DEFAULT 3,
     tos_content TEXT NOT NULL DEFAULT '1. Acceptance of Terms: By obtaining or using any script or key from this service, you agree to these Terms.
 2. No Tampering: Decompiling, reverse engineering, dumping bytecode, or bypassing heartbeat checks is strictly prohibited.
-3. IP Binding: License keys are uniquely tied to the IP address and identity of the claimant. Sharing keys is not permitted.
+3. Device Lock: Each license key locks to the first device and Roblox account that runs it. Sharing keys is not permitted.
 4. Violations: Any violation results in an automatic, permanent IP and session ban without prior notice.',
     updated_at TIMESTAMPTZ NOT NULL DEFAULT timezone('utc'::text, now())
 );

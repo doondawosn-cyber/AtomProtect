@@ -9,7 +9,9 @@
 //      DISCORD_VERIFIED_ROLE_ID (optional: membership alone is enough when unset),
 //      DISCORD_REDIRECT_URI (optional: defaults to <origin>/api/claim/discord/callback).
 import type { NextRequest } from "next/server";
+import crypto from "crypto";
 import { createSignedToken, verifySignedToken } from "@/lib/anti-bypass";
+import { requestBaseUrl } from "@/lib/ip";
 
 const API = "https://discord.com/api/v10";
 export const DISCORD_SCOPES = "identify guilds.members.read";
@@ -36,9 +38,8 @@ export function discordConfigured(): boolean {
 }
 
 export function siteOrigin(req: NextRequest): string {
-  const proto = req.headers.get("x-forwarded-proto") || req.nextUrl.protocol.replace(":", "") || "https";
-  const host = req.headers.get("x-forwarded-host") || req.headers.get("host") || req.nextUrl.host;
-  return `${proto}://${host}`;
+  // Validated Host / protocol (raw x-forwarded-host used to be trusted here).
+  return requestBaseUrl(req);
 }
 
 export function redirectUri(req: NextRequest): string {
@@ -110,12 +111,42 @@ export async function checkMembership(accessToken: string): Promise<MembershipSt
   }
 }
 
+// The identity cookie carries the player's Discord access token (needed to re-check guild
+// membership at claim time). It used to sit in the cookie in plain base64, so anything that could
+// read the cookie value (a browser extension, a shared computer, a log) got a live Discord token.
+// It is now AES-256-GCM encrypted with a key derived from ANTI_BYPASS_SECRET.
+function tokenKey(): Buffer {
+  const secret = process.env.ANTI_BYPASS_SECRET || "";
+  if (!secret) throw new Error("ANTI_BYPASS_SECRET is not configured; cannot encrypt the Discord session.");
+  return crypto.createHash("sha256").update("atom-discord-at:" + secret).digest();
+}
+
+function sealAccessToken(token: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", tokenKey(), iv);
+  const enc = Buffer.concat([cipher.update(token, "utf8"), cipher.final()]);
+  return "v1." + Buffer.concat([iv, cipher.getAuthTag(), enc]).toString("base64url");
+}
+
+function openAccessToken(sealed: string): string {
+  if (!sealed || !sealed.startsWith("v1.")) return ""; // old plain-text cookies: treat as signed out
+  try {
+    const buf = Buffer.from(sealed.slice(3), "base64url");
+    if (buf.length < 29) return "";
+    const decipher = crypto.createDecipheriv("aes-256-gcm", tokenKey(), buf.subarray(0, 12));
+    decipher.setAuthTag(buf.subarray(12, 28));
+    return Buffer.concat([decipher.update(buf.subarray(28)), decipher.final()]).toString("utf8");
+  } catch {
+    return "";
+  }
+}
+
 export function signIdentity(id: string, tag: string, accessToken: string): string {
   return createSignedToken<DiscordIdentity>({
     t: "dc",
     id,
     tag,
-    at: accessToken,
+    at: sealAccessToken(accessToken),
     exp: Date.now() + DISCORD_ID_TTL_SEC * 1000,
   });
 }
@@ -126,5 +157,7 @@ export function readIdentity(req: NextRequest): { id: string; tag: string; acces
   if (!raw) return null;
   const v = verifySignedToken<DiscordIdentity>(raw);
   if (!v.valid || !v.payload || v.payload.t !== "dc" || !/^\d{5,25}$/.test(v.payload.id)) return null;
-  return { id: v.payload.id, tag: v.payload.tag, accessToken: v.payload.at || "" };
+  const accessToken = openAccessToken(v.payload.at || "");
+  if (!accessToken) return null; // undecryptable or pre-encryption cookie: sign in again
+  return { id: v.payload.id, tag: v.payload.tag, accessToken };
 }

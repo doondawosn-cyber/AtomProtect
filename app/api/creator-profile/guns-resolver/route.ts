@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { isAuthenticated } from "@/lib/auth";
 
 export const dynamic = "force-dynamic";
 
@@ -8,6 +9,11 @@ export const dynamic = "force-dynamic";
 const ALLOWED_RESOLVER_HOSTS = new Set(["guns.lol", "www.guns.lol"]);
 
 export async function POST(req: NextRequest) {
+  // Admin-only (it fetches a remote page server-side). The proxy also guards this path, but every
+  // other admin route re-checks the session itself so a proxy bug can't open it up.
+  if (!(await isAuthenticated(req))) {
+    return NextResponse.json({ error: "Unauthorized. Admin session required." }, { status: 401 });
+  }
   try {
     const body = await req.json();
     let query = (body.query || body.username || "").trim();

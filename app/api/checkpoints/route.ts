@@ -1,4 +1,4 @@
-﻿// app/api/checkpoints/route.ts
+// app/api/checkpoints/route.ts
 import { NextRequest, NextResponse } from "next/server";
 import { publicError } from "@/lib/http-errors";
 import { dbService } from "@/lib/store";
@@ -35,7 +35,10 @@ export async function GET(req: NextRequest) {
       }
     }
 
-    const checkpoints = await dbService.getCheckpoints(scriptId || undefined);
+    const allForScript = await dbService.getCheckpoints(scriptId || undefined);
+    // Work.ink link IDs are admin-only detail.
+    const isAdmin = await isAuthenticated();
+    const checkpoints = isAdmin ? allForScript : allForScript.map(({ workink_link_id: _l, ...cp }) => (void _l, cp));
     const profile = await dbService.getCreatorProfile();
 
     return NextResponse.json({
@@ -61,21 +64,69 @@ export async function POST(req: NextRequest) {
     if (!title || !title.trim()) {
       return NextResponse.json({ error: "Checkpoint title is required." }, { status: 400 });
     }
-    if (!url || !url.trim()) {
+    if (!url || typeof url !== "string" || !url.trim()) {
       return NextResponse.json({ error: "Checkpoint destination URL is required." }, { status: 400 });
     }
+    // Players are redirected to this URL, so only real web links are accepted.
+    let parsedUrl: URL | null = null;
+    try {
+      parsedUrl = new URL(url.trim());
+    } catch {
+      parsedUrl = null;
+    }
+    if (!parsedUrl || (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:")) {
+      return NextResponse.json({ error: "Checkpoint URL must start with https:// (or http://)." }, { status: 400 });
+    }
 
-    const isWorkink = url.includes("work.ink") || url.includes("workink.net") || Number(duration_seconds) === 0;
+    const host = parsedUrl.hostname.toLowerCase();
+    const isWorkinkHost = /(^|\.)work\.ink$/.test(host) || /(^|\.)workink\.net$/.test(host);
+    const isWorkink = isWorkinkHost || Number(duration_seconds) === 0;
+    // A Work.ink step can only be completed by a Work.ink completion token, so its link must be a
+    // real Work.ink link (a 0-second "Work.ink" step pointing anywhere else could never be finished).
+    if (isWorkink && !isWorkinkHost) {
+      return NextResponse.json(
+        { error: "Work.ink checkpoints need a Work.ink link (https://work.ink/...). For other sites, use a timed checkpoint." },
+        { status: 400 }
+      );
+    }
     const duration = isWorkink ? 0 : Math.max(1, Number(duration_seconds) || 5);
     const orderNum = Number(order) || 1;
 
+    // The checkpoint must belong to a real script (or the shared "all" set).
+    const targetScriptId = typeof script_id === "string" && script_id.trim() ? script_id.trim() : "all";
+    if (targetScriptId !== "all") {
+      const scripts = await dbService.getScriptsLite();
+      if (!scripts.some((s) => s.id === targetScriptId)) {
+        return NextResponse.json({ error: "That script no longer exists. Pick a script and save again." }, { status: 400 });
+      }
+    }
+
+    // Work.ink link binding (migration 005). Keep the learned link unless the admin sets/clears it,
+    // and forget it when the checkpoint's URL changes (a different Work.ink link has a different id).
+    const existing = id ? (await dbService.getAllCheckpoints()).find((cp) => cp.id === id) : undefined;
+    let workinkLinkId: number | null = null;
+    if (isWorkink) {
+      if (body.workink_link_id === null || body.workink_link_id === "") {
+        workinkLinkId = null;
+      } else if (body.workink_link_id !== undefined) {
+        const n = Number(body.workink_link_id);
+        if (!Number.isSafeInteger(n) || n <= 0) {
+          return NextResponse.json({ error: "Work.ink link ID must be a positive whole number." }, { status: 400 });
+        }
+        workinkLinkId = n;
+      } else if (existing && existing.url === url.trim()) {
+        workinkLinkId = existing.workink_link_id ?? null;
+      }
+    }
+
     const saved = await dbService.saveCheckpoint({
       id: id || undefined,
-      script_id: script_id || "all",
+      script_id: targetScriptId,
       title: title.trim(),
       url: url.trim(),
       duration_seconds: duration,
       order: orderNum,
+      workink_link_id: workinkLinkId,
     });
 
     void dbService.audit("settings.checkpoint_save", { target: saved.id, details: { title: saved.title } });

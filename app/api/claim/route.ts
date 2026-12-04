@@ -6,6 +6,7 @@ import { antiBypassService, createSignedToken, verifySignedToken } from "@/lib/a
 import { HWID_RE, HWID_RESET_COOLDOWN_HOURS, normalizeHwid } from "@/lib/store";
 import { adminAlert } from "@/lib/alerts";
 import { checkMembership, discordConfigured, readIdentity } from "@/lib/discord-oauth";
+import { lookupIpIntel } from "@/lib/ip-intel";
 
 // Per-key proof-of-ownership cookie so the full key is only re-shown to the browser that claimed it.
 function claimCookieName(keyId: string): string {
@@ -38,26 +39,9 @@ async function isVpnOrProxy(req: NextRequest, ip: string): Promise<boolean> {
 
   if (via || proxyConnection) return true;
 
-  if (ip === "127.0.0.1" || ip === "::1" || ip.startsWith("192.168.") || ip.startsWith("10.")) {
-    return false;
-  }
-
-  try {
-    const res = await fetch(`http://ip-api.com/json/${ip}?fields=status,message,proxy,hosting`, {
-      cache: "no-store",
-      headers: { "User-Agent": "AeroAuthProxyCheck/1.0" },
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data.proxy === true || data.hosting === true) {
-        return true;
-      }
-    }
-  } catch {
-    // If external service is unavailable, fail open
-  }
-
-  return false;
+  // HTTPS lookup, cached; private IPs and provider outages fail open.
+  const intel = await lookupIpIntel(ip);
+  return Boolean(intel && (intel.proxy || intel.hosting));
 }
 
 export async function GET(req: NextRequest) {
@@ -143,9 +127,10 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // If client is pinging that checkpoint validation has started
+    // Legacy ping from old claim pages. It used to write a "started" analytics row for anyone who
+    // POSTed it (no session, no script), so it could be spammed to skew the checkpoint stats.
+    // Real starts are recorded by /api/checkpoints/session when a session actually begins.
     if (action === "start_checkpoint") {
-      await dbService.recordCheckpoint("started", ip);
       return NextResponse.json({ status: "checkpoint_started" });
     }
 
@@ -407,6 +392,13 @@ export async function POST(req: NextRequest) {
           { status: 403 }
         );
       }
+
+      // The key is always for the script whose checkpoints were completed (never "any pool").
+      if (!targetScriptId && claimValidation.scriptId) targetScriptId = claimValidation.scriptId;
+    }
+
+    if (!targetScriptId) {
+      return NextResponse.json({ error: "Please select a script first." }, { status: 400 });
     }
 
     // 5. Enforce 1 key per user: per Discord account in Discord mode, per IP otherwise.
@@ -453,8 +445,12 @@ export async function POST(req: NextRequest) {
       }
     }
 
-    // Record checkpoint completion
-    await dbService.recordCheckpoint("completed", ip);
+    // A checkpoint run already logged its own "completed" row (with session + script). Logging it
+    // again here double-counted every claim in the checkpoint analytics (completion rates could pass
+    // 100%). Only the Discord free first key, which skips the checkpoints, is logged here.
+    if (firstKeyFree) {
+      await dbService.recordCheckpoint("completed", ip, targetScriptId);
+    }
 
     const claimRes = NextResponse.json({
       success: true,

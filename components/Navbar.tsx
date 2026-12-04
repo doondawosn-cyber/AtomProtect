@@ -10,6 +10,8 @@ import { cn, focusRing } from "@/lib/utils";
 interface Props {
   scripts?: ScriptSummary[];
   discordUrl?: string;
+  /** Overall status from the status page ("operational", "degraded", ...). Omitted = no badge. */
+  status?: string;
 }
 
 const navLink = cn(
@@ -17,37 +19,49 @@ const navLink = cn(
   focusRing,
 );
 
-export default function Navbar({ scripts, discordUrl = "https://discord.gg/Ecdp5sBhcz" }: Props) {
+// Was a hardcoded green "Systems normal" badge, shown even during an outage.
+const STATUS_BADGE: Record<string, { label: string; tone: "success" | "warning" | "danger" | "accent" }> = {
+  operational: { label: "All systems normal", tone: "success" },
+  maintenance: { label: "Maintenance", tone: "accent" },
+  degraded: { label: "Degraded", tone: "warning" },
+  partial_outage: { label: "Partial outage", tone: "warning" },
+  major_outage: { label: "Major outage", tone: "danger" },
+};
+
+export default function Navbar({ scripts, discordUrl = "https://discord.gg/Ecdp5sBhcz", status }: Props) {
+  const badge = status ? STATUS_BADGE[status] : undefined;
   return (
-    <header className="sticky top-0 z-40 border-b border-line bg-canvas/85 backdrop-blur-md">
+    <header className="sticky top-0 z-40 border-b border-line/70 bg-canvas/80 backdrop-blur-md">
       <div className="mx-auto flex h-14 max-w-6xl items-center justify-between gap-4 px-4 sm:px-6">
-        {/* Brand + status */}
         <div className="flex items-center gap-4">
           <Link href="/" className={cn("rounded-md", focusRing)} aria-label="AtomProtect home">
             <Logo size="md" />
           </Link>
-          <Badge tone="success" dot className="hidden md:inline-flex">
-            Systems normal
-          </Badge>
+          {badge && (
+            <Link href="/status" className={cn("hidden rounded md:inline-flex", focusRing)}>
+              <Badge tone={badge.tone} dot>
+                {badge.label}
+              </Badge>
+            </Link>
+          )}
         </div>
 
-        {/* Section anchors */}
-        <nav aria-label="Sections" className="hidden items-center gap-6 lg:flex">
-          <a href="#features" className={navLink}>
-            Capabilities
-          </a>
-          <a href="#telemetry" className={navLink}>
-            Telemetry
-          </a>
-          <a href="#scripts" className={navLink}>
+        {/* Absolute links so they also work from /claim and /hubs (they used to be bare #anchors). */}
+        <nav aria-label="Site" className="hidden items-center gap-6 lg:flex">
+          <Link href="/#how" className={navLink}>
+            Get a key
+          </Link>
+          <Link href="/#scripts" className={navLink}>
             Scripts
-          </a>
+          </Link>
+          <Link href="/#protection" className={navLink}>
+            Protection
+          </Link>
           <Link href="/status" className={navLink}>
             Status
           </Link>
         </nav>
 
-        {/* Actions */}
         <div className="flex items-center gap-2">
           <a
             href={discordUrl}
@@ -60,11 +74,11 @@ export default function Navbar({ scripts, discordUrl = "https://discord.gg/Ecdp5
           </a>
 
           {scripts ? (
-            <ClaimScriptModal scripts={scripts} buttonText="Claim key" variant="primary" size="sm" />
+            <ClaimScriptModal scripts={scripts} buttonText="Get a key" variant="primary" size="sm" />
           ) : (
             <Link href="/claim" className={buttonClasses({ variant: "primary", size: "sm" })}>
               <Key />
-              <span>Claim key</span>
+              <span>Get a key</span>
             </Link>
           )}
         </div>

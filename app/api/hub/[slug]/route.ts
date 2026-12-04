@@ -7,7 +7,7 @@
 // hub.freeroam now only sets whether member scripts default to keyless ('inherit').
 import { NextRequest, NextResponse } from "next/server";
 import { dbService } from "@/lib/store";
-import { getClientIp } from "@/lib/ip";
+import { getClientIp, requestBaseUrl } from "@/lib/ip";
 import { getObfuscatedHubUI } from "@/lib/hub-delivery";
 import { wrapPolymorphicLuau } from "@/lib/polymorphic";
 import { obfuscateLuauVM, verifyLuauBytecode } from "@/lib/obfuscator";
@@ -91,9 +91,7 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ slug
     return new NextResponse(NOT_FOUND, { status: 404, headers: { "Content-Type": "text/plain" } });
   }
 
-  const protocol = req.headers.get("x-forwarded-proto") || "http";
-  const host = req.headers.get("host") || "localhost:3000";
-  const baseUrl = `${protocol}://${host}`;
+  const baseUrl = requestBaseUrl(req);
 
   const secureHeaders = {
     "Content-Type": "text/plain; charset=utf-8",

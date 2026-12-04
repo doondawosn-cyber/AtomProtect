@@ -429,6 +429,9 @@ export interface CheckpointItem {
   duration_seconds: number;
   order: number;
   created_at: string;
+  /** Work.ink checkpoints only: the Work.ink link whose completion tokens count for this step
+   *  (learned from the first verified completion, or set in the dashboard). Migration 005. */
+  workink_link_id?: number | null;
 }
 
 export interface CreatorEmblem {
@@ -635,6 +638,11 @@ const defaultCheckpoints: CheckpointItem[] = [
   },
 ];
 
+const LEGACY_TOS_IP_LINE =
+  "3. IP Binding: License keys are uniquely tied to the IP address and identity of the claimant. Sharing keys is not permitted.";
+const CURRENT_TOS_DEVICE_LINE =
+  "3. Device Lock: Each license key locks to the first device and Roblox account that runs it. Sharing keys is not permitted.";
+
 const initialDb: LocalDatabase = {
   loader_configs: [defaultLoaderConfig],
   scripts: [],
@@ -655,7 +663,7 @@ const initialDb: LocalDatabase = {
     discord_bot_token: "",
     discord_invite_url: "https://discord.gg/Ecdp5sBhcz",
     vpn_detection_enabled: true,
-    tos_content: `1. Acceptance of Terms: By obtaining or using any script or key from this service, you agree to these Terms.\n2. No Tampering: Decompiling, reverse engineering, dumping bytecode, or bypassing heartbeat checks is strictly prohibited.\n3. IP Binding: License keys are uniquely tied to the IP address and identity of the claimant. Sharing keys is not permitted.\n4. Violations: Any violation results in an automatic, permanent IP and session ban without prior notice.`,
+    tos_content: `1. Acceptance of Terms: By obtaining or using any script or key from this service, you agree to these Terms.\n2. No Tampering: Decompiling, reverse engineering, dumping bytecode, or bypassing heartbeat checks is strictly prohibited.\n3. Device Lock: Each license key locks to the first device and Roblox account that runs it. Sharing keys is not permitted.\n4. Violations: Any violation results in an automatic, permanent IP and session ban without prior notice.`,
   },
   staff_reviews: [],
   global_announcements: [],
@@ -1123,11 +1131,14 @@ export const dbService = {
       }
     }
 
+    // Keep the original creation date on edits (it used to be reset to "now" on every save).
+    const priorCreated =
+      (script as { created_at?: string }).created_at || db.scripts.find((s) => s.id === id)?.created_at;
     const record: ScriptRecord = {
       ...script,
       slug: cleanSlug,
       id,
-      created_at: now,
+      created_at: priorCreated || now,
       updated_at: now,
     };
 
@@ -3905,14 +3916,20 @@ export const dbService = {
       try {
         const { data, error } = await supabase.from("system_settings").select("*").eq("id", 1).maybeSingle();
         if (data && !error) {
-          return {
-            ...local,
-            ...data,
-          };
+          const merged = { ...local, ...data } as SystemSettings;
+          // The original default Terms promised IP-bound keys; keys now lock to a device. Swap that
+          // one untouched default sentence when reading (a customised Terms text is left as is).
+          if (typeof merged.tos_content === "string" && merged.tos_content.includes(LEGACY_TOS_IP_LINE)) {
+            merged.tos_content = merged.tos_content.replace(LEGACY_TOS_IP_LINE, CURRENT_TOS_DEVICE_LINE);
+          }
+          return merged;
         }
       } catch (err) {
         console.error("Supabase getSettings error:", err);
       }
+    }
+    if (typeof local.tos_content === "string" && local.tos_content.includes(LEGACY_TOS_IP_LINE)) {
+      return { ...local, tos_content: local.tos_content.replace(LEGACY_TOS_IP_LINE, CURRENT_TOS_DEVICE_LINE) };
     }
     return local;
   },
@@ -4977,14 +4994,57 @@ export const dbService = {
     writeLocalDb(db);
 
     if (isSupabaseConfigured && supabase) {
-      try {
-        await supabase.from("checkpoints").upsert(record);
-      } catch (err) {
-        console.error("Supabase saveCheckpoint error:", err);
+      // supabase-js returns errors instead of throwing, and this used to ignore them: a failed save
+      // reported success in the dashboard while the live database never changed.
+      let { error } = await supabase.from("checkpoints").upsert(record);
+      if (error && /workink_link_id/i.test(error.message || "")) {
+        // Migration 005 not applied yet: save everything else.
+        const { workink_link_id: _skip, ...withoutLink } = record;
+        void _skip;
+        ({ error } = await supabase.from("checkpoints").upsert(withoutLink));
+      }
+      if (error) {
+        console.error("Supabase saveCheckpoint error:", error);
+        throw new Error(error.message);
       }
     }
 
     return record;
+  },
+
+  /**
+   * Records which Work.ink link a checkpoint belongs to, only if it isn't set yet (first verified
+   * completion wins; concurrent completions can't overwrite each other).
+   * "unsupported" = migration 005 hasn't been applied, so the link check is skipped.
+   */
+  async claimCheckpointWorkinkLink(id: string, linkId: number): Promise<"set" | "taken" | "unsupported"> {
+    const db = readLocalDb();
+    const local = (db.checkpoints || []).find((cp) => cp.id === id);
+
+    if (isSupabaseConfigured && supabase) {
+      const { data, error } = await supabase
+        .from("checkpoints")
+        .update({ workink_link_id: linkId })
+        .eq("id", id)
+        .is("workink_link_id", null)
+        .select("id");
+      if (error) {
+        if (/workink_link_id/i.test(error.message || "")) return "unsupported";
+        console.error("Supabase claimCheckpointWorkinkLink error:", error);
+        return "unsupported";
+      }
+      if (local && (local.workink_link_id === null || local.workink_link_id === undefined)) {
+        local.workink_link_id = linkId;
+        writeLocalDb(db);
+      }
+      return Array.isArray(data) && data.length > 0 ? "set" : "taken";
+    }
+
+    if (!local) return "unsupported";
+    if (local.workink_link_id !== null && local.workink_link_id !== undefined) return "taken";
+    local.workink_link_id = linkId;
+    writeLocalDb(db);
+    return "set";
   },
 
   async deleteCheckpoint(id: string): Promise<boolean> {

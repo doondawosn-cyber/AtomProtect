@@ -1,6 +1,6 @@
 // app/layout.tsx
 import type { Metadata } from "next";
-import { Hanken_Grotesk, JetBrains_Mono } from "next/font/google";
+import { Big_Shoulders, Hanken_Grotesk, JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 
 // UI text: a clean, slightly technical grotesk with tabular figures.
@@ -17,9 +17,19 @@ const fontMono = JetBrains_Mono({
   display: "swap",
 });
 
+// Marketing display face only (homepage headings): condensed, industrial, like signage on
+// reactor shielding. Never used for body text or UI.
+const fontDisplay = Big_Shoulders({
+  subsets: ["latin"],
+  variable: "--font-display",
+  display: "swap",
+  axes: ["opsz"],
+});
+
 export const metadata: Metadata = {
-  title: "AtomProtect | Lua Script Protection & Access Gateway",
-  description: "Cryptographic IP-locking, in-game loader verification, and live heartbeat telemetry for Roblox script creators.",
+  title: "AtomProtect | Roblox script protection and license keys",
+  description:
+    "Get a license key for AtomProtect scripts. Every script runs inside its own virtual machine, keys lock to one device, and code is only sent after the key checks out.",
 };
 
 export default function RootLayout({
@@ -28,7 +38,7 @@ export default function RootLayout({
   children: React.ReactNode;
 }>) {
   return (
-    <html lang="en" className={`dark scroll-smooth ${fontSans.variable} ${fontMono.variable}`}>
+    <html lang="en" className={`dark scroll-smooth ${fontSans.variable} ${fontMono.variable} ${fontDisplay.variable}`}>
       <body className="min-h-screen bg-canvas font-sans text-fg antialiased selection:bg-accent/30 selection:text-fg">
         {children}
       </body>

@@ -30,21 +30,36 @@ import { Alert, Badge, Button, Card, Field, Input, buttonClasses } from "@/compo
 import { cn, focusRing } from "@/lib/utils";
 
 // Fast client-side Proof-of-Work solver (takes ~20ms in genuine browsers, defeats headless HTTP scrapers)
+// It used to stop after 300,000 tries and submit a wrong answer, which the server counts as a
+// bypass strike. At the default difficulty (4 hex zeros, ~65k tries on average) that happened to
+// about 1 in 100 genuine steps. It now runs until it finds the answer.
 async function solvePoW(nonce: string, difficulty: number): Promise<string> {
   const prefix = "0".repeat(difficulty);
   const encoder = new TextEncoder();
-  let i = 0;
-  while (i < 300000) {
-    const data = encoder.encode(nonce + i);
-    const hashBuf = await window.crypto.subtle.digest("SHA-256", data);
-    const hashArr = Array.from(new Uint8Array(hashBuf));
-    const hashHex = hashArr.map((b) => b.toString(16).padStart(2, "0")).join("");
-    if (hashHex.startsWith(prefix)) {
-      return String(i);
-    }
-    i++;
+  for (let i = 0; i < 200_000_000; i++) {
+    const hashBuf = await window.crypto.subtle.digest("SHA-256", encoder.encode(nonce + i));
+    const bytes = new Uint8Array(hashBuf);
+    let hex = "";
+    for (let b = 0; b < Math.ceil(difficulty / 2); b++) hex += bytes[b].toString(16).padStart(2, "0");
+    if (hex.startsWith(prefix)) return String(i);
   }
-  return String(i);
+  return "";
+}
+
+// The challenge a step must answer lives inside its server-signed active step token. Reading it
+// from there (instead of from separately stored page state) means a reload or a late response
+// can never make the page answer a stale challenge, which the server would count as a strike.
+function powFromStepToken(token: string): { nonce: string; difficulty: number } | null {
+  try {
+    const b64 = token.split(".")[0].replace(/-/g, "+").replace(/_/g, "/");
+    const json = JSON.parse(atob(b64 + "===".slice((b64.length + 3) % 4)));
+    if (typeof json.powNonce === "string" && json.powNonce) {
+      return { nonce: json.powNonce, difficulty: Number(json.powDifficulty) || 4 };
+    }
+  } catch {
+    // fall through
+  }
+  return null;
 }
 
 // Anti-tamper check to detect typical browser bypass scripts / userscripts
@@ -103,6 +118,26 @@ function SlideToClaim({
         setSliderPos(max);
         onComplete();
       }
+    }
+  };
+
+  // Keyboard: each Right-arrow / End press moves the handle a quarter of the way, so finishing
+  // still takes several deliberate presses (like dragging it). Left / Home moves it back.
+  const handleKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (disabled || loading || completed || !trackRef.current) return;
+    const max = trackRef.current.getBoundingClientRect().width - 44;
+    const step = max / 4;
+    let next = sliderPos;
+    if (e.key === "ArrowRight" || e.key === "ArrowUp" || e.key === "End") next = Math.min(max, sliderPos + step);
+    else if (e.key === "ArrowLeft" || e.key === "ArrowDown" || e.key === "Home") next = 0;
+    else return;
+    e.preventDefault();
+    if (sliderPos === 0 && next > 0) dragStartTimeRef.current = Date.now();
+    setSliderPos(next);
+    if (next >= max * 0.92 && Date.now() - dragStartTimeRef.current >= 140) {
+      setCompleted(true);
+      setSliderPos(max);
+      onComplete();
     }
   };
 
@@ -179,10 +214,19 @@ function SlideToClaim({
       <div
         onMouseDown={(e) => handleStart(e.clientX)}
         onTouchStart={(e) => e.touches[0] && handleStart(e.touches[0].clientX)}
+        onKeyDown={handleKey}
         style={{ transform: `translateX(${sliderPos}px)` }}
-        aria-hidden
+        role="slider"
+        tabIndex={disabled || completed ? -1 : 0}
+        aria-label="Slide to claim your key. Press the right arrow key to slide."
+        aria-disabled={disabled || loading || undefined}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={
+          completed ? 100 : trackRef.current ? Math.round((sliderPos / Math.max(1, trackRef.current.getBoundingClientRect().width - 44)) * 100) : 0
+        }
         className={cn(
-          "absolute left-1 flex h-10 w-10 cursor-grab items-center justify-center rounded-md shadow-popover transition-transform duration-75 active:cursor-grabbing",
+          "absolute left-1 flex h-10 w-10 cursor-grab items-center justify-center rounded-md shadow-popover transition-transform duration-75 active:cursor-grabbing focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 focus-visible:ring-offset-canvas",
           completed
             ? "cursor-default bg-success text-canvas"
             : disabled
@@ -233,6 +277,9 @@ export default function ClaimKeyPage() {
 
   // Refs for timer and background tab callbacks
   const currentStepTokenRef = useRef<string | null>(null);
+  // One verify request at a time: the timer's auto-verify and a manual "Verify task" click used to
+  // overlap, and both could be counted, showing e.g. "4 of 3 completed".
+  const verifyInFlightRef = useRef(false);
   currentStepTokenRef.current = currentStepToken;
   const activeCpIndexRef = useRef(0);
   activeCpIndexRef.current = activeCpIndex;
@@ -244,6 +291,8 @@ export default function ClaimKeyPage() {
   targetScriptRef.current = targetScript;
   const claimIdRef = useRef("");
   claimIdRef.current = claimId;
+  const claimTokenRef = useRef<string | null>(null);
+  claimTokenRef.current = claimToken;
 
   // Creator Profile
   const [profile, setProfile] = useState<CreatorProfile>({
@@ -436,6 +485,19 @@ export default function ClaimKeyPage() {
     if (typeof window === "undefined") return;
     const params = new URLSearchParams(window.location.search);
     let slug = params.get("script") || "";
+    // Coming back from Work.ink: the script whose checkpoint the player actually opened wins over
+    // whatever the Work.ink link's destination URL says. A destination copied for another script
+    // (or with no ?script= at all) used to land the player on the wrong script, or on the picker,
+    // where the single-use token was wasted.
+    const returningToken = params.get("t") || params.get("token") || params.get("workink_token");
+    if (returningToken) {
+      try {
+        const pending = JSON.parse(localStorage.getItem("atom_wk_pending") || "null");
+        if (pending && typeof pending.slug === "string" && pending.slug && Date.now() - Number(pending.at || 0) < 2 * 60 * 60 * 1000) {
+          slug = pending.slug;
+        }
+      } catch {}
+    }
     if (slug) {
       try { sessionStorage.setItem("atom_last_script", slug); } catch {}
     } else {
@@ -710,6 +772,8 @@ export default function ClaimKeyPage() {
             sessionStorage.setItem(key, JSON.stringify(updatedState));
           } catch {}
 
+          try { localStorage.removeItem("atom_wk_pending"); } catch {}
+
           // Clean token from URL history cleanly
           const cleanUrl = new URL(window.location.href);
           cleanUrl.searchParams.delete("t");
@@ -778,6 +842,7 @@ export default function ClaimKeyPage() {
 
     let gatewayToken = stepGatewayTokens[index] || (cp as any).gatewayToken;
     let gatewayUrl = stepGatewayUrls[index] || cp.url;
+    let activeSessionId = sessionId;
 
     // Fallback: If session not yet initialized or token missing, initialize now
     if (!gatewayToken) {
@@ -797,6 +862,7 @@ export default function ClaimKeyPage() {
           gatewayToken = initData.stepDetails[index].gatewayToken;
           gatewayUrl = initData.stepDetails[index].gatewayUrl;
           setSessionId(initData.sessionId);
+          activeSessionId = initData.sessionId;
           setPowChallenge(initData.powChallenge);
           setStepGatewayUrls(initData.stepDetails.map((s: any) => s.gatewayUrl));
           setStepGatewayTokens(initData.stepDetails.map((s: any) => s.gatewayToken));
@@ -820,7 +886,7 @@ export default function ClaimKeyPage() {
         completedCpIds,
         activeCpIndex: index,
         claimToken,
-        sessionId,
+        sessionId: activeSessionId,
         currentStepToken,
         workinkOpenedCpId: cp.id,
         powChallenge,
@@ -832,6 +898,13 @@ export default function ClaimKeyPage() {
 
     // For Work.ink: navigate in SAME TAB so returning from Work.ink brings them right back into this tab!
     if (isWorkink) {
+      // Remember which script this Work.ink task belongs to (see the return handling above).
+      try {
+        localStorage.setItem(
+          "atom_wk_pending",
+          JSON.stringify({ slug: scriptSlug || targetScript?.slug || "", cpId: cp.id, at: Date.now() })
+        );
+      } catch {}
       setWorkinkOpenedCpId(cp.id);
       setTimerRunning(false);
       setCurrentTimer(null);
@@ -890,6 +963,8 @@ export default function ClaimKeyPage() {
     const activeIndex = indexOverride !== undefined ? indexOverride : activeCpIndexRef.current;
     const activeCp = checkpointsRef.current[activeIndex];
     if (!activeCp || !activeToken) return;
+    if (verifyInFlightRef.current) return;
+    verifyInFlightRef.current = true;
 
     setVerifyingStep(true);
     setError(null);
@@ -897,7 +972,7 @@ export default function ClaimKeyPage() {
     try {
       // Compute proof of work in background
       let powSolution = "";
-      const curPow = powChallengeRef.current;
+      const curPow = powFromStepToken(activeToken) || powChallengeRef.current;
       if (curPow) {
         powSolution = await solvePoW(curPow.nonce, curPow.difficulty);
       }
@@ -919,6 +994,17 @@ export default function ClaimKeyPage() {
       const data = await res.json();
 
       if (!res.ok || !data.success) {
+        if (data.already_verified) {
+          // A duplicate verify of a step that already went through (e.g. the timer and a manual
+          // click racing). Progress is already recorded server-side; just reflect it.
+          setCompletedCpIds((prev) => (prev.includes(activeCp.id) ? prev : [...prev, activeCp.id]));
+          setStepEndTime(null);
+          setCurrentStepToken(null);
+          if (!claimTokenRef.current) {
+            setError("This step was already verified. Reload the page to continue where you left off.");
+          }
+          return;
+        }
         if (data.locked_out) {
           setIsLockedOut(true);
           setError(data.error || "Access Denied: You have been locked out due to multiple bypass attempts.");
@@ -948,7 +1034,7 @@ export default function ClaimKeyPage() {
       }
 
       // Step successfully verified on server!
-      setCompletedCpIds((prev) => [...prev, activeCp.id]);
+      setCompletedCpIds((prev) => (prev.includes(activeCp.id) ? prev : [...prev, activeCp.id]));
       setStepEndTime(null);
 
       if (data.allCompleted && data.claimToken) {
@@ -964,6 +1050,7 @@ export default function ClaimKeyPage() {
       console.error(err);
       setError("Failed to verify step with server. Please try again.");
     } finally {
+      verifyInFlightRef.current = false;
       setVerifyingStep(false);
     }
   };
@@ -1472,7 +1559,7 @@ export default function ClaimKeyPage() {
                       <span className="text-fg-muted">Checkpoints</span>
                       <span className="font-data text-caption text-fg-muted">
                         <span className={cn(allCheckpointsDone ? "text-success-text" : "text-fg")}>
-                          {completedCpIds.length}
+                          {checkpoints.filter((cp) => completedCpIds.includes(cp.id)).length}
                         </span>{" "}
                         of {checkpoints.length} completed
                       </span>
@@ -1544,7 +1631,9 @@ export default function ClaimKeyPage() {
                                   </div>
                                   <p className="truncate text-caption text-fg-subtle">
                                     {isCompleted
-                                      ? "Verified by Work.ink API ✓"
+                                      ? isWorkink
+                                        ? "Verified by Work.ink"
+                                        : "Completed"
                                       : isWorkink
                                       ? workinkOpenedCpId === cp.id
                                         ? "Task in progress. Complete on Work.ink to unlock automatically..."
@@ -1714,7 +1803,7 @@ export default function ClaimKeyPage() {
                 >
                   {alreadyClaimed
                     ? claimedMessage || "You already have an active key for this script. Copy it into your script."
-                    : "Your key has been allocated and cryptographically bound to your IP."}
+                    : "Your key is ready. It locks to the first device that runs it."}
                 </Alert>
 
                 {/* Key Display */}

@@ -336,13 +336,12 @@ export default function LoaderBuilderPage() {
         if (selectedScriptId && selectedScriptId !== "all") {
           const targetScript = scripts.find((s) => s.id === selectedScriptId);
           if (targetScript) {
+            // PATCH only the link. Re-posting the whole script to POST /api/scripts used to re-run
+            // the obfuscator and reset fields the dashboard never sees (GitHub token, hub membership).
             await fetch("/api/scripts", {
-              method: "POST",
+              method: "PATCH",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                ...targetScript,
-                loader_config_id: data.config.id,
-              }),
+              body: JSON.stringify({ id: targetScript.id, loader_config_id: data.config.id }),
             });
           }
         } else {
@@ -350,12 +349,9 @@ export default function LoaderBuilderPage() {
           for (const s of scripts) {
             if (!s.loader_config_id || s.loader_config_id === data.config.id || selectedScriptId === "all") {
               await fetch("/api/scripts", {
-                method: "POST",
+                method: "PATCH",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  ...s,
-                  loader_config_id: data.config.id,
-                }),
+                body: JSON.stringify({ id: s.id, loader_config_id: data.config.id }),
               });
             }
           }

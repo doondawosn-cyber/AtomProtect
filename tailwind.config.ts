@@ -69,6 +69,12 @@ const config: Config = {
         },
         info: { DEFAULT: rgb("accent"), text: rgb("accent-text") },
 
+        // ---- Homepage "reactor pool" palette (marketing only) ----
+        pool: rgb("pool"),
+        shield: rgb("shield"),
+        core: rgb("core"),
+        lead: rgb("lead"),
+
         // ---- Raw neutral scale (cool graphite) ----
         ink: {
           50: "#f5f6f8",
@@ -112,6 +118,8 @@ const config: Config = {
           "Roboto",
           "sans-serif",
         ],
+        // Homepage headings only.
+        display: ["var(--font-display)", "Impact", "Arial Narrow", "sans-serif"],
         mono: [
           "var(--font-mono)",
           "ui-monospace",

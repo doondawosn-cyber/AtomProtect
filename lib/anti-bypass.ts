@@ -97,15 +97,18 @@ export function verifySignedToken<T extends object>(
   }
 }
 
-// Difficulty 4 (~65k SHA-256 hashes on average, well under a second in a browser) — 16x the
-// cost of the old default of 3, which was trivially cheap to automate. Raising it by one more
-// (hex) nibble multiplies the attacker's work by 16 while staying imperceptible for a real
-// browser/mobile client, so it is tunable per deployment via ANTI_BYPASS_POW_DIFFICULTY.
-// Clamped to 3..6 so a typo can't make the challenge impossible (6 ≈ 16M hashes, still ~1s in JS)
-// or trivially cheap.
+// Difficulty = number of leading zero hex digits; each extra digit multiplies the work by 16.
+// The claim page solves it in JavaScript with crypto.subtle at very roughly 100k–300k hashes per
+// second on a typical phone or laptop:
+//   3 ≈ 4k hashes     (instant, but cheap to automate)
+//   4 ≈ 65k hashes    (default: well under a second)
+//   5 ≈ 1M hashes     (several seconds; noticeably slow on phones)
+//   6 ≈ 16M hashes    (about a minute or more: far too slow for real players)
+// Tunable via ANTI_BYPASS_POW_DIFFICULTY, clamped to 3..5 so a typo can't make every checkpoint
+// unbearably slow (6 used to be allowed under the mistaken belief that it took ~1s).
 const configuredPowDifficulty = Number(process.env.ANTI_BYPASS_POW_DIFFICULTY);
 export const POW_DIFFICULTY =
-  Number.isFinite(configuredPowDifficulty) && configuredPowDifficulty >= 3 && configuredPowDifficulty <= 6
+  Number.isFinite(configuredPowDifficulty) && configuredPowDifficulty >= 3 && configuredPowDifficulty <= 5
     ? Math.floor(configuredPowDifficulty)
     : 4;
 
@@ -349,6 +352,8 @@ export const antiBypassService = {
     remainingSeconds?: number;
     sid?: string;
     step?: number;
+    scriptId?: string;
+    isLastStep?: boolean;
   } {
     const res = verifySignedToken<ActiveStepTokenPayload>(activeStepToken);
     if (!res.valid || !res.payload) {
@@ -428,6 +433,8 @@ export const antiBypassService = {
         claimToken,
         sid: payload.sid,
         step: payload.step,
+        scriptId: payload.scriptId,
+        isLastStep: true,
       };
     } else {
       const nextStepIndex = payload.step + 1;
@@ -440,6 +447,8 @@ export const antiBypassService = {
         nextPowChallenge: nextPow,
         sid: payload.sid,
         step: payload.step,
+        scriptId: payload.scriptId,
+        isLastStep: false,
       };
     }
   },
@@ -495,7 +504,7 @@ export const antiBypassService = {
     claimToken: string,
     ip: string,
     scriptId: string
-  ): { valid: boolean; error?: string; tokenId?: string } {
+  ): { valid: boolean; error?: string; tokenId?: string; scriptId?: string } {
     const res = verifySignedToken<ClaimTokenPayload>(claimToken);
     if (!res.valid || !res.payload) {
       return { valid: false, error: res.error || "Invalid or expired checkpoint authorization token." };
@@ -511,14 +520,15 @@ export const antiBypassService = {
     }
 
     // The token is bound to the script whose checkpoints were completed; it must not be
-    // redeemable for a key on a different script.
-    if (
-      payload.scriptId &&
-      payload.scriptId !== "all" &&
-      scriptId &&
-      scriptId !== "all" &&
-      payload.scriptId !== scriptId
-    ) {
+    // redeemable for a key on a different script. SECURITY: this used to skip the check whenever
+    // either side was empty or "all", so finishing the cheapest script's checkpoints and then
+    // claiming with no script selected drew a key from ANY script's pool. A token must now name a
+    // concrete script, and the claim (if it names one) must be for that same script.
+    const tokenScript = payload.scriptId && payload.scriptId !== "all" ? payload.scriptId : "";
+    if (!tokenScript) {
+      return { valid: false, error: "Claim token is not bound to a script. Please redo the checkpoints." };
+    }
+    if (scriptId && scriptId !== tokenScript) {
       return { valid: false, error: "Claim token was issued for a different script." };
     }
 
@@ -535,6 +545,6 @@ export const antiBypassService = {
       if (first) consumedClaimTokens.delete(first);
     }
 
-    return { valid: true, tokenId: claimToken.split(".")[1] };
+    return { valid: true, tokenId: claimToken.split(".")[1], scriptId: tokenScript };
   },
 };

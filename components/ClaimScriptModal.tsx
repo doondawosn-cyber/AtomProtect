@@ -57,12 +57,12 @@ export default function ClaimScriptModal({
         onClose={() => setIsOpen(false)}
         size="lg"
         title="Choose a script"
-        description="Your key is generated for this script and bound to your network IP."
+        description="A key works for one script and locks to the first device that runs it."
         footer={
           <div className="flex flex-1 items-center justify-between text-caption text-fg-subtle">
             <span className="inline-flex items-center gap-1.5">
               <ShieldCheck className="size-3.5 text-fg-subtle" />
-              IP-bound verification
+              Device-locked keys
             </span>
             <span className="font-data">
               {scripts.length} script{scripts.length === 1 ? "" : "s"} active
@@ -106,13 +106,13 @@ export default function ClaimScriptModal({
                         {s.use_auth !== false ? (
                           <Badge tone="accent">
                             <Lock className="size-3" />
-                            IP lock
+                            Key required
                           </Badge>
                         ) : (
                           <Badge>Direct</Badge>
                         )}
                       </div>
-                      <p className="mt-0.5 text-caption text-fg-subtle">Bound to your IP when claimed.</p>
+                      <p className="mt-0.5 text-caption text-fg-subtle">{s.use_auth !== false ? "Complete the checkpoints to get a key." : "No key needed."}</p>
                     </div>
                   </div>
                   <span className="flex shrink-0 items-center gap-0.5 text-caption font-medium text-fg-muted group-hover:text-fg">
