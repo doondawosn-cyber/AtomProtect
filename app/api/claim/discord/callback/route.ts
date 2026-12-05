@@ -13,6 +13,7 @@ import {
   discordConfigured,
   exchangeCodeForUser,
   isHttps,
+  markVerified,
   redirectUri,
   signIdentity,
 } from "@/lib/discord-oauth";
@@ -69,6 +70,9 @@ export async function GET(req: NextRequest) {
   const membership = await checkMembership(user.accessToken);
   if (membership === "reauth") return finish("failed"); // token rejected right after issuing it
   // Identity (incl. access token) is stored either way so the page can poll membership and the
-  // claim API can re-check live before handing out a key.
-  return finish(membership, user);
+  // claim API can re-check live before handing out a key. If Discord couldn't be asked right now
+  // ("error"), the page just keeps checking; no scary banner.
+  const res = finish(membership === "error" ? "checking" : membership, user);
+  if (membership === "verified") markVerified(res, req, user.id);
+  return res;
 }

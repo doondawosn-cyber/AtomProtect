@@ -335,13 +335,18 @@ export default function ClaimKeyPage() {
     reauth?: boolean; // the saved Discord sign-in stopped working; sign in again
   } | null>(null);
   const [discordChecking, setDiscordChecking] = useState(false);
+  // Messages about the Discord sign-in itself (back from Discord's screen, sign-in expired). Kept
+  // apart from `error` so a fresh answer from Discord can clear them: a one-off "couldn't reach
+  // Discord" used to stay on screen even after the next check said they were verified.
+  const [discordNotice, setDiscordNotice] = useState<string | null>(null);
 
   const refreshDiscordMe = async () => {
     setDiscordChecking(true);
     try {
       const r = await fetch("/api/claim/discord/me", { cache: "no-store" });
       const me = await r.json();
-      if (me?.reauth) setError("Your Discord sign-in expired. Press Verify with Discord again.");
+      if (me?.reauth) setDiscordNotice("Your Discord sign-in expired. Press Verify with Discord again.");
+      else if (me?.signed_in && me.status && me.status !== "error") setDiscordNotice(null);
       // A failed check (network blip, Discord busy) keeps the last answer instead of signing the
       // player out on screen.
       setDiscordMe((prev) => (me && typeof me.available === "boolean" ? me : prev));
@@ -529,10 +534,10 @@ export default function ClaimKeyPage() {
         cancelled: "Discord sign-in was cancelled.",
         expired: "That Discord sign-in link expired. Please try again.",
         failed: "Discord sign-in failed. Please try again.",
-        error: "Couldn't reach Discord to check your membership. Please try again in a minute.",
         unavailable: "Discord sign-in isn't set up yet. Please contact the administrator.",
       };
-      if (msgs[dc]) setError(msgs[dc]);
+      // "verified" and "checking" (Discord didn't answer yet; the page keeps checking) need no message.
+      if (msgs[dc]) setDiscordNotice(msgs[dc]);
       const clean = new URL(window.location.href);
       clean.searchParams.delete("discord");
       window.history.replaceState({}, document.title, clean.toString());
@@ -1071,6 +1076,7 @@ export default function ClaimKeyPage() {
 
   // First key: claim it automatically the moment they're verified (one shot).
   const autoClaimedRef = useRef(false);
+  const busyRetriesRef = useRef(0);
   useEffect(() => {
     if (claimMethod !== "discord_oauth" || !discordFreeKey) return;
     if (step === "claimed" || loading || autoClaimedRef.current || !scriptSlug) return;
@@ -1160,6 +1166,15 @@ export default function ClaimKeyPage() {
 
       if (data.discord_required || data.discord_status || data.checkpoints_required) {
         refreshDiscordMe(); // e.g. free first key already used elsewhere -> switch to the tasks
+      }
+
+      // Discord didn't answer the server's membership re-check: try again by itself a few times
+      // instead of leaving the player on an error.
+      if (data.discord_busy && busyRetriesRef.current < 3) {
+        busyRetriesRef.current += 1;
+        setError("Discord is a bit slow right now, retrying...");
+        setTimeout(() => void handleClaimKey(), 4000 * busyRetriesRef.current);
+        return;
       }
 
       if (data.locked_out) {
@@ -1381,6 +1396,11 @@ export default function ClaimKeyPage() {
             {error && !vpnDetected && (
               <Alert tone="danger" icon={<AlertCircle />} className="mb-4">
                 {error}
+              </Alert>
+            )}
+            {discordNotice && !error && !vpnDetected && step !== "claimed" && claimMethod === "discord_oauth" && (
+              <Alert tone="warning" icon={<AlertCircle />} className="mb-4">
+                {discordNotice}
               </Alert>
             )}
 

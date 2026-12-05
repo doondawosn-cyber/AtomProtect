@@ -8,7 +8,7 @@
 // Env: DISCORD_CLIENT_ID, DISCORD_CLIENT_SECRET, DISCORD_GUILD_ID,
 //      DISCORD_VERIFIED_ROLE_ID (optional: membership alone is enough when unset),
 //      DISCORD_REDIRECT_URI (optional: defaults to <origin>/api/claim/discord/callback).
-import type { NextRequest } from "next/server";
+import type { NextRequest, NextResponse } from "next/server";
 import crypto from "crypto";
 import { createSignedToken, verifySignedToken } from "@/lib/anti-bypass";
 import { requestBaseUrl } from "@/lib/ip";
@@ -123,39 +123,83 @@ export type MembershipStatus = "verified" | "not_member" | "not_verified" | "rea
 export async function checkMembership(accessToken: string): Promise<MembershipStatus> {
   const c = discordConfig();
   if (!accessToken || !c.guildId) return "error";
-  try {
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const res = await fetch(`${API}/users/@me/guilds/${c.guildId}/member`, {
+  const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+  // Discord occasionally refuses a perfectly good request (429 rate limit, 5xx, or a 403 from its
+  // edge). One such blip right after sign-in used to show "Couldn't reach Discord" and fail the
+  // claim, so transient failures are retried a few times before giving up.
+  const MAX_ATTEMPTS = 3;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    let res: Response;
+    try {
+      res = await fetch(`${API}/users/@me/guilds/${c.guildId}/member`, {
         headers: { Authorization: `Bearer ${accessToken}`, "User-Agent": DISCORD_UA },
         cache: "no-store",
       });
-      if (res.status === 404) return "not_member";
-      if (res.status === 401) return "reauth";
-      if (res.status === 429 && attempt === 0) {
-        // Rate limited: wait it out once if it's short, otherwise report "try again".
-        const body = (await res.json().catch(() => ({}))) as { retry_after?: number };
-        const waitSec = Number(res.headers.get("retry-after")) || Number(body.retry_after) || 0;
-        if (waitSec > 0 && waitSec <= 3) {
-          await new Promise((r) => setTimeout(r, Math.ceil(waitSec * 1000) + 100));
-          continue;
-        }
-        console.warn("[discord-oauth] member check rate limited, retry after", waitSec, "s");
-        return "error";
-      }
-      if (!res.ok) {
-        console.error("[discord-oauth] member check failed:", res.status, (await res.text()).slice(0, 200));
-        return "error";
-      }
+    } catch (err) {
+      console.error(`[discord-oauth] member check attempt ${attempt} threw:`, err);
+      if (attempt < MAX_ATTEMPTS) await sleep(500 * attempt);
+      continue;
+    }
+    if (res.status === 404) return "not_member";
+    if (res.status === 401) return "reauth";
+    if (res.ok) {
       const member = (await res.json()) as { roles?: string[]; pending?: boolean };
       if (member.pending) return "not_verified"; // hasn't passed membership screening yet
       if (c.verifiedRoleId && !(member.roles || []).includes(c.verifiedRoleId)) return "not_verified";
       return "verified";
     }
-    return "error";
-  } catch (err) {
-    console.error("[discord-oauth] member check threw:", err);
-    return "error";
+    const text = (await res.text().catch(() => "")).slice(0, 200);
+    console.error(
+      `[discord-oauth] member check attempt ${attempt} failed: ${res.status}`,
+      `retry-after=${res.headers.get("retry-after")} scope=${res.headers.get("x-ratelimit-scope")}`,
+      text
+    );
+    if (attempt >= MAX_ATTEMPTS) break;
+    let waitMs = 500 * attempt;
+    if (res.status === 429) {
+      let retryAfter = Number(res.headers.get("retry-after")) || 0;
+      try {
+        retryAfter = Number(JSON.parse(text).retry_after) || retryAfter;
+      } catch {}
+      if (retryAfter > 4) break; // long rate limit: let the caller fall back / try later
+      waitMs = Math.ceil(retryAfter * 1000) + 150;
+    }
+    await sleep(waitMs);
   }
+  return "error";
+}
+
+// "Recently verified" memory. Once Discord has confirmed the player holds the verified role, a
+// short-lived signed cookie remembers it, so a Discord hiccup on the NEXT check (e.g. the claim a
+// second later) doesn't block them. Only used when Discord can't be reached; a real
+// not_member / not_verified answer always wins.
+export const DISCORD_VERIFIED_COOKIE = "atom_dc_ok";
+const VERIFIED_MEMORY_SEC = 30 * 60;
+
+export function markVerified(res: NextResponse, req: NextRequest, discordId: string) {
+  res.cookies.set({
+    name: DISCORD_VERIFIED_COOKIE,
+    value: createSignedToken({ t: "dcv", id: discordId, exp: Date.now() + VERIFIED_MEMORY_SEC * 1000 }),
+    httpOnly: true,
+    secure: isHttps(req),
+    sameSite: "lax",
+    path: "/",
+    maxAge: VERIFIED_MEMORY_SEC,
+  });
+}
+
+export function recentlyVerified(req: NextRequest, discordId: string): boolean {
+  const raw = req.cookies.get(DISCORD_VERIFIED_COOKIE)?.value;
+  if (!raw) return false;
+  const v = verifySignedToken<{ t: string; id: string }>(raw);
+  return Boolean(v.valid && v.payload?.t === "dcv" && v.payload.id === discordId);
+}
+
+/** checkMembership, falling back to a recent confirmed "verified" if Discord can't be reached. */
+export async function membershipFor(req: NextRequest, who: { id: string; accessToken: string }): Promise<MembershipStatus> {
+  const status = await checkMembership(who.accessToken);
+  if (status === "error" && recentlyVerified(req, who.id)) return "verified";
+  return status;
 }
 
 // The identity cookie carries the player's Discord access token (needed to re-check guild

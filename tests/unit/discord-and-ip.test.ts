@@ -2,7 +2,7 @@
 // The Discord identity cookie must not expose the Discord access token, and private / malformed
 // IPs must never be sent to the IP lookup provider.
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { signIdentity, readIdentity, checkMembership } from "@/lib/discord-oauth";
+import { signIdentity, readIdentity, checkMembership, markVerified, membershipFor } from "@/lib/discord-oauth";
 import { createSignedToken } from "@/lib/anti-bypass";
 import { isPrivateIp, lookupIpIntel } from "@/lib/ip-intel";
 
@@ -59,9 +59,21 @@ describe("Discord membership check", () => {
       [respond(200, { roles: [VERIFIED], pending: true }), "not_verified"],
       [respond(404, { code: 10004 }), "not_member"],
       [respond(401, { code: 0 }), "reauth"],
-      [respond(500, {}), "error"],
     ];
     for (const [res, expected] of cases) {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res));
+      expect(await checkMembership("tok")).toBe(expected);
+    }
+  });
+
+  it("gives up with error after repeated server failures", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockImplementation(async () => respond(500, {})));
+    expect(await checkMembership("tok")).toBe("error");
+  });
+
+  it("treats any member as verified when no verified role is configured", async () => {
+    vi.stubEnv("DISCORD_VERIFIED_ROLE_ID", "");
+    for (const [res, expected] of [[respond(200, { roles: [] }), "verified"]] as Array<[Response, string]>) {
       vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res));
       expect(await checkMembership("tok")).toBe(expected);
     }
@@ -82,6 +94,34 @@ describe("Discord membership check", () => {
     vi.stubGlobal("fetch", fetchMock);
     expect(await checkMembership("tok")).toBe("verified");
     expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("retries a one-off Discord refusal (403 / 5xx) instead of failing", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(respond(403, { message: "internal network error", code: 40333 }))
+      .mockResolvedValueOnce(respond(502, {}))
+      .mockResolvedValueOnce(respond(200, { roles: [VERIFIED] }));
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await checkMembership("tok")).toBe("verified");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("falls back to a recent confirmed verification only when Discord can't be reached", async () => {
+    const res = { cookies: { set: vi.fn() } } as any;
+    const req = { nextUrl: { protocol: "https:" }, headers: { get: () => null } } as any;
+    markVerified(res, req, "123456789012345678");
+    const cookie = res.cookies.set.mock.calls[0][0].value;
+    const reqWithOk = { cookies: { get: (n: string) => (n === "atom_dc_ok" ? { value: cookie } : undefined) } } as any;
+    const who = { id: "123456789012345678", accessToken: "tok" };
+
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(respond(429, { retry_after: 30 })));
+    expect(await membershipFor(reqWithOk, who)).toBe("verified");
+    // someone else's cookie doesn't count
+    expect(await membershipFor(reqWithOk, { ...who, id: "999999999999999999" })).toBe("error");
+    // a real "not verified" answer always wins over the memory
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(respond(200, { roles: [] })));
+    expect(await membershipFor(reqWithOk, who)).toBe("not_verified");
   });
 
   it("reports error (try again) on a long rate limit instead of waiting", async () => {

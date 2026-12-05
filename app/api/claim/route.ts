@@ -5,7 +5,7 @@ import { getClientIp } from "@/lib/ip";
 import { antiBypassService, createSignedToken, verifySignedToken } from "@/lib/anti-bypass";
 import { HWID_RE, HWID_RESET_COOLDOWN_HOURS, normalizeHwid } from "@/lib/store";
 import { adminAlert } from "@/lib/alerts";
-import { DISCORD_ID_COOKIE, checkMembership, discordConfigured, readIdentity } from "@/lib/discord-oauth";
+import { DISCORD_ID_COOKIE, discordConfigured, membershipFor, readIdentity } from "@/lib/discord-oauth";
 import { lookupIpIntel } from "@/lib/ip-intel";
 
 // Per-key proof-of-ownership cookie so the full key is only re-shown to the browser that claimed it.
@@ -250,7 +250,9 @@ export async function POST(req: NextRequest) {
           { status: 401 }
         );
       }
-      const membership = await checkMembership(who.accessToken);
+      // Live re-check; if Discord can't be reached right now, a verification Discord confirmed in
+      // the last 30 minutes (signed cookie) still counts.
+      const membership = await membershipFor(req, who);
       if (membership === "reauth") {
         const res = NextResponse.json(
           { error: "Your Discord sign-in expired. Press Verify with Discord again.", discord_required: true },
@@ -276,8 +278,8 @@ export async function POST(req: NextRequest) {
       }
       if (membership !== "verified") {
         return NextResponse.json(
-          { error: "Couldn't reach Discord to check your membership. Please try again in a minute." },
-          { status: 502 }
+          { error: "Discord didn't answer just now. Press Try again in a few seconds.", discord_busy: true },
+          { status: 503, headers: { "Retry-After": "5" } }
         );
       }
       if (!targetScriptId) {
