@@ -56,3 +56,13 @@ The bot's role must be above any role it assigns, and it needs **Manage Roles** 
    npm start
    ```
 7. In Discord, run `/setup` and `/setuptickets`.
+
+## Running
+
+* `npm start` starts the bot. `npm run stop` stops it (from any terminal).
+* Only **one** copy may run at a time. Two copies both receive every button click and race to answer it, which
+  shows up as `Unknown interaction` (10062) / `Interaction has already been acknowledged` (40060) errors and
+  "This interaction failed" for users. The bot holds a lock on `127.0.0.1:47813` (override with `AEROBOT_LOCK_PORT`)
+  and refuses to start if another copy already has it. Use `npm run stop` first, then `npm start`.
+* An occasional single `Could not answer ... (code 10062)` warning is normal: it means Discord delivered a click
+  late (slow network / PC waking from sleep) and it had already expired.

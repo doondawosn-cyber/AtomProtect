@@ -331,6 +331,8 @@ export default function ClaimKeyPage() {
     tag?: string;
     status?: "verified" | "not_member" | "not_verified" | "error";
     first_key_free?: boolean; // never claimed a key before -> this one comes right after verifying
+    verify_url?: string | null; // direct link to the server's #verify channel
+    reauth?: boolean; // the saved Discord sign-in stopped working; sign in again
   } | null>(null);
   const [discordChecking, setDiscordChecking] = useState(false);
 
@@ -338,9 +340,13 @@ export default function ClaimKeyPage() {
     setDiscordChecking(true);
     try {
       const r = await fetch("/api/claim/discord/me", { cache: "no-store" });
-      setDiscordMe(await r.json());
+      const me = await r.json();
+      if (me?.reauth) setError("Your Discord sign-in expired. Press Verify with Discord again.");
+      // A failed check (network blip, Discord busy) keeps the last answer instead of signing the
+      // player out on screen.
+      setDiscordMe((prev) => (me && typeof me.available === "boolean" ? me : prev));
     } catch {
-      setDiscordMe(null);
+      // keep the previous state; the next poll retries
     } finally {
       setDiscordChecking(false);
     }
@@ -518,8 +524,8 @@ export default function ClaimKeyPage() {
     const dc = params.get("discord");
     if (dc) {
       const msgs: Record<string, string> = {
-        not_member: "You're signed in, but you haven't joined our Discord server yet. Join it, then press Re-check.",
-        not_verified: "You're in the server but not verified yet. Press Verify in the verification channel, then press Re-check.",
+        not_member: "You're signed in, but you haven't joined our Discord server yet. Join it and press Verify in #verify. This page updates by itself.",
+        not_verified: "You're in the server but not verified yet. Press Verify in the #verify channel. This page updates by itself.",
         cancelled: "Discord sign-in was cancelled.",
         expired: "That Discord sign-in link expired. Please try again.",
         failed: "Discord sign-in failed. Please try again.",
@@ -1082,23 +1088,36 @@ export default function ClaimKeyPage() {
   }, [claimMethod, discordVerified, scriptSlug]);
 
   // Discord mode: once signed in but not yet a verified member, re-check membership on a timer so
-  // joining + verifying in the server is detected automatically (no manual button). Stops as soon
-  // as they're verified (auto-claim takes over) or after a few minutes.
+  // joining + verifying in the server is detected automatically. It used to stop for good after
+  // ~3.5 minutes, which is shorter than joining + verifying often takes (and phones pause the tab
+  // while the player is in the Discord app), so the page sat on "not verified" until reloaded.
+  // Now: every 4s for the first 5 minutes, then every 15s, plus an immediate check whenever the
+  // player switches back to this tab. Stops as soon as they're verified.
   useEffect(() => {
     if (claimMethod !== "discord_oauth") return;
     if (step === "claimed") return;
     if (!discordMe?.available || !discordMe.signed_in) return;
     if (discordMe.status === "verified") return;
-    let polls = 0;
-    const id = setInterval(() => {
-      polls += 1;
-      if (polls > 60) {
-        clearInterval(id);
-        return;
-      }
-      refreshDiscordMe();
-    }, 3500);
-    return () => clearInterval(id);
+    const startedAt = Date.now();
+    let timer: ReturnType<typeof setTimeout>;
+    const schedule = () => {
+      const delay = Date.now() - startedAt < 5 * 60 * 1000 ? 4000 : 15000;
+      timer = setTimeout(() => {
+        if (document.visibilityState === "visible") refreshDiscordMe();
+        schedule();
+      }, delay);
+    };
+    schedule();
+    const onBack = () => {
+      if (document.visibilityState === "visible") refreshDiscordMe();
+    };
+    document.addEventListener("visibilitychange", onBack);
+    window.addEventListener("focus", onBack);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onBack);
+      window.removeEventListener("focus", onBack);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [claimMethod, discordMe?.available, discordMe?.signed_in, discordMe?.status, step]);
 
@@ -1511,29 +1530,59 @@ export default function ClaimKeyPage() {
                                 </p>
                                 <p className="text-caption text-fg-subtle">
                                   Signed in as {discordMe?.tag}.{" "}
-                                  {st === "not_member"
-                                    ? "Join below, then press Verify in the server."
-                                    : st === "not_verified"
-                                    ? "Press Verify in the verification channel."
-                                    : "One moment..."}{" "}
-                                  This page unlocks automatically.
+                                  {st === "error"
+                                    ? "Discord is busy, retrying..."
+                                    : "This page unlocks by itself once you're verified."}
                                 </p>
                               </div>
                             </div>
 
-                            <a
-                              href={discordInvite}
-                              target="_blank"
-                              rel="noreferrer"
-                              className={buttonClasses({
-                                variant: "primary",
-                                size: "lg",
-                                className: "w-full bg-[#5865F2] text-white hover:bg-[#4752C4] active:bg-[#4752C4]",
-                              })}
-                            >
-                              <span>{st === "not_member" ? "Join Discord server" : "Open Discord"}</span>
-                              <ExternalLink />
-                            </a>
+                            {st !== "error" && (
+                              <ol className="space-y-1 text-body-sm text-fg-muted">
+                                <li className={cn(st !== "not_member" && "text-success-text")}>
+                                  1. Join our Discord server{st !== "not_member" ? " ✓" : ""}
+                                </li>
+                                <li>
+                                  2. Open the <strong className="text-fg">#verify</strong> channel and press{" "}
+                                  <strong className="text-fg">Verify</strong>
+                                </li>
+                                <li>3. Come back to this page</li>
+                              </ol>
+                            )}
+
+                            {st === "not_member" ? (
+                              <a
+                                href={discordInvite}
+                                target="_blank"
+                                rel="noreferrer"
+                                className={buttonClasses({
+                                  variant: "primary",
+                                  size: "lg",
+                                  className: "w-full bg-[#5865F2] text-white hover:bg-[#4752C4] active:bg-[#4752C4]",
+                                })}
+                              >
+                                <span>Join Discord server</span>
+                                <ExternalLink />
+                              </a>
+                            ) : (
+                              <a
+                                href={discordMe?.verify_url || discordInvite}
+                                target="_blank"
+                                rel="noreferrer"
+                                className={buttonClasses({
+                                  variant: "primary",
+                                  size: "lg",
+                                  className: "w-full bg-[#5865F2] text-white hover:bg-[#4752C4] active:bg-[#4752C4]",
+                                })}
+                              >
+                                <span>{discordMe?.verify_url ? "Open #verify in Discord" : "Open Discord"}</span>
+                                <ExternalLink />
+                              </a>
+                            )}
+                            <p className="text-caption text-fg-subtle">
+                              Pressed Verify and nothing happened? Make sure you&apos;re signed in to the same Discord
+                              account as <strong>{discordMe?.tag}</strong>, or ask for help in the server.
+                            </p>
 
                             <div className="flex items-center justify-between gap-2 border-t border-line pt-2">
                               <Button variant="secondary" size="xs" onClick={refreshDiscordMe} disabled={discordChecking}>

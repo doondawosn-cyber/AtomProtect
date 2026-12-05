@@ -20,8 +20,41 @@ const {
 } = require("discord.js");
 const fs = require("fs");
 const path = require("path");
+const net = require("net");
 
-const configPath = path.join(__dirname, "config.json");
+// Data files live next to the bot unless AEROBOT_DATA_DIR points elsewhere (used by tests).
+const dataDir = process.env.AEROBOT_DATA_DIR || __dirname;
+const configPath = path.join(dataDir, "config.json");
+
+// Only ONE copy of the bot may run per token. Two copies both receive every
+// button click and race to answer it; the loser gets "Unknown interaction"
+// (10062) or "Interaction has already been acknowledged" (40060) and the user
+// sees "This interaction failed". A localhost port is the lock: the OS frees it
+// automatically when the process dies, so it can never go stale. Connecting to
+// it returns the owning PID (used by stop.js and the error message below).
+const LOCK_PORT = Number(process.env.AEROBOT_LOCK_PORT) || 47813;
+
+function acquireSingleInstanceLock() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer((sock) => sock.end(String(process.pid)));
+    srv.once("error", (err) => (err.code === "EADDRINUSE" ? resolve(null) : reject(err)));
+    srv.listen({ port: LOCK_PORT, host: "127.0.0.1", exclusive: true }, () => {
+      srv.unref();
+      resolve(srv);
+    });
+  });
+}
+
+function readLockOwnerPid() {
+  return new Promise((resolve) => {
+    const sock = net.connect(LOCK_PORT, "127.0.0.1");
+    let buf = "";
+    sock.setTimeout(1500, () => sock.destroy());
+    sock.on("data", (d) => (buf += d));
+    sock.on("close", () => resolve(Number(buf) || null));
+    sock.on("error", () => resolve(null));
+  });
+}
 
 function loadConfig() {
   try {
@@ -46,7 +79,7 @@ function saveConfig(cfg) {
 // Stored in scripts-panel.json so a posted panel keeps working across restarts
 // (button handlers re-read it live, keyed by stable per-script ids).
 // ---------------------------------------------------------------------------
-const panelPath = path.join(__dirname, "scripts-panel.json");
+const panelPath = path.join(dataDir, "scripts-panel.json");
 const PANEL_DEFAULT_COLOR = "5865F2";
 const MAX_SCRIPTS = 24; // leaves a row free for the editor-back button in preview
 
@@ -310,6 +343,40 @@ const setupSessions = new Map();
 const ticketSetupSessions = new Map();
 const updateSecondSessions = new Map();
 
+// Guards against double-clicks creating two tickets / closing one twice.
+const ticketsBeingCreated = new Set(); // user ids
+const ticketsBeingClosed = new Set(); // channel ids
+
+// Discord error codes that just mean "this click can no longer be answered"
+// (it expired, or something else already answered it). Not worth a stack trace.
+const STALE_INTERACTION_CODES = new Set([10062, 40060]);
+
+function describeInteraction(interaction) {
+  const what = interaction.commandName ? `/${interaction.commandName}` : interaction.customId || `type ${interaction.type}`;
+  return `${what} by ${interaction.user?.tag || interaction.user?.id || "unknown"}`;
+}
+
+// Last-resort handler for anything a handler throws, so a failed click gets an
+// error message instead of Discord's generic "This interaction failed".
+async function handleInteractionError(interaction, err) {
+  if (STALE_INTERACTION_CODES.has(err?.code)) {
+    console.warn(`[AeroBot] Could not answer ${describeInteraction(interaction)}: ${err.message} (code ${err.code}).`);
+    return;
+  }
+  console.error(`[AeroBot] Error handling ${describeInteraction(interaction)}:`, err);
+  if (!interaction.isRepliable?.()) return;
+  const content = "Something went wrong handling that. Please try again, or contact an administrator if it keeps happening.";
+  try {
+    if (interaction.deferred || interaction.replied) {
+      await interaction.followUp({ content, flags: MessageFlags.Ephemeral });
+    } else {
+      await interaction.reply({ content, flags: MessageFlags.Ephemeral });
+    }
+  } catch {
+    // The interaction is gone; nothing more we can do.
+  }
+}
+
 // Replies when a wizard step is clicked after the bot restarted / session was lost
 function expiredSession(interaction) {
   return interaction.update({
@@ -318,8 +385,45 @@ function expiredSession(interaction) {
   });
 }
 
+// Catch-up for joins the bot missed. The #verify channel is only visible to the join
+// ("unverified") role, and that role is only handed out by guildMemberAdd. Anyone who joined
+// while the bot was offline got no role, could never see the Verify button, and the website
+// kept telling them they weren't verified. Give every member that has neither role the join
+// role, on startup and every 10 minutes.
+async function assignMissingJoinRoles() {
+  config = loadConfig();
+  const joinRoleId = config.verification?.joinRoleId;
+  const verifiedRoleId = config.verification?.verifiedRoleId;
+  if (!joinRoleId) return;
+  for (const guild of client.guilds.cache.values()) {
+    if (config.guildId && guild.id !== config.guildId) continue;
+    const joinRole = guild.roles.cache.get(joinRoleId);
+    if (!joinRole) continue;
+    try {
+      const members = await guild.members.fetch();
+      let fixed = 0;
+      for (const member of members.values()) {
+        if (member.user.bot) continue;
+        if (member.roles.cache.has(joinRoleId)) continue;
+        if (verifiedRoleId && member.roles.cache.has(verifiedRoleId)) continue;
+        try {
+          await member.roles.add(joinRole, "Missed join (bot was offline)");
+          fixed += 1;
+        } catch (err) {
+          console.error(`[AeroBot] Could not give ${joinRole.name} to ${member.user.tag}:`, err.message);
+        }
+      }
+      if (fixed) console.log(`[AeroBot] Catch-up: gave ${joinRole.name} to ${fixed} member(s) who joined while the bot was offline.`);
+    } catch (err) {
+      console.error("[AeroBot] Catch-up member scan failed:", err.message);
+    }
+  }
+}
+
 client.once("clientReady", () => {
   console.log(`[AeroBot] Logged in as ${client.user.tag}`);
+  assignMissingJoinRoles();
+  setInterval(assignMissingJoinRoles, 10 * 60 * 1000).unref?.();
 });
 
 // ============================================================================
@@ -350,7 +454,7 @@ client.on("guildMemberAdd", async (member) => {
         const joinEmbed = new EmbedBuilder()
           .setAuthor({
             name: `${member.user.tag}`,
-            iconURL: member.user.displayAvatarURL({ dynamic: true }),
+            iconURL: member.user.displayAvatarURL(),
           })
           .setTitle("📥 Member Joined")
           .setDescription(`${member} has joined the server.`)
@@ -372,7 +476,7 @@ client.on("guildMemberAdd", async (member) => {
             }
           )
           .setColor(0x10b981) // Emerald Green
-          .setThumbnail(member.user.displayAvatarURL({ dynamic: true, size: 256 }))
+          .setThumbnail(member.user.displayAvatarURL({ size: 256 }))
           .setTimestamp();
 
         await logChannel.send({ embeds: [joinEmbed] });
@@ -407,7 +511,7 @@ client.on("guildMemberRemove", async (member) => {
       const leaveEmbed = new EmbedBuilder()
         .setAuthor({
           name: `${member.user.tag}`,
-          iconURL: member.user.displayAvatarURL({ dynamic: true }),
+          iconURL: member.user.displayAvatarURL(),
         })
         .setTitle("📤 Member Left")
         .setDescription(`**${member.user.tag}** left or was removed from the server.`)
@@ -434,7 +538,7 @@ client.on("guildMemberRemove", async (member) => {
           }
         )
         .setColor(0xf43f5e) // Rose Red
-        .setThumbnail(member.user.displayAvatarURL({ dynamic: true, size: 256 }))
+        .setThumbnail(member.user.displayAvatarURL({ size: 256 }))
         .setTimestamp();
 
       await logChannel.send({ embeds: [leaveEmbed] });
@@ -658,14 +762,35 @@ async function transferRoleMembers(interaction, fromRole, toRole, removeOldRole 
   });
 }
 
+// Posts the public scripts panel into the interaction's channel. Acknowledges
+// first (sending can be slow) and reports a missing-permission failure instead
+// of leaving the admin with "This interaction failed".
+async function postPanelHere(interaction, panel) {
+  await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+  try {
+    await interaction.channel.send(buildPanelOverview(panel));
+  } catch (err) {
+    console.error("[AeroBot] Failed to post scripts panel:", err);
+    return interaction.editReply({
+      content: `❌ I couldn't post the panel here (${err.message}). I need View Channel, Send Messages and Embed Links in this channel.`,
+    });
+  }
+  return interaction.editReply({ content: "✅ Scripts panel posted to this channel." });
+}
+
 // ============================================================================
 // 2. SLASH COMMAND INTERACTIONS
 // ============================================================================
-client.on("interactionCreate", async (interaction) => {
-  // Check if owner or admin
+client.on("interactionCreate", (interaction) => {
+  handleInteraction(interaction).catch((err) => handleInteractionError(interaction, err));
+});
+
+async function handleInteraction(interaction) {
+  // Check if owner or admin. memberPermissions is always a resolved bitfield;
+  // interaction.member.permissions can be a raw string for uncached members.
   const isOwner =
     interaction.guild?.ownerId === interaction.user.id ||
-    interaction.member?.permissions.has(PermissionsBitField.Flags.Administrator);
+    Boolean(interaction.memberPermissions?.has(PermissionsBitField.Flags.Administrator));
 
   // --------------------------------------------------------------------------
   // /setup (Verification & Join/Leave Logs Wizard)
@@ -1142,45 +1267,47 @@ client.on("interactionCreate", async (interaction) => {
   // 3. BUTTON: VERIFY MEMBER
   // --------------------------------------------------------------------------
   if (interaction.isButton() && interaction.customId === "button_verify_member") {
+    // Acknowledge first: adding + removing roles is two API calls and can take
+    // longer than Discord's 3s window (that caused "Unknown interaction").
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
     config = loadConfig();
     const verifiedRoleId = config.verification?.verifiedRoleId;
     const joinRoleId = config.verification?.joinRoleId;
 
     if (!verifiedRoleId) {
-      return interaction.reply({
+      return interaction.editReply({
         content: "Verification role is not configured yet. Please contact an administrator.",
-        flags: MessageFlags.Ephemeral,
+      });
+    }
+
+    const verifiedRole = interaction.guild.roles.cache.get(verifiedRoleId);
+    if (!verifiedRole) {
+      return interaction.editReply({
+        content: "The verified role no longer exists. Please contact an administrator to re-run `/setup`.",
       });
     }
 
     try {
-      const member = interaction.member;
-      const verifiedRole = interaction.guild.roles.cache.get(verifiedRoleId);
+      // interaction.member comes with the click (no REST lookup: GET /guilds/x/members/y
+      // returns 403 40333 on this guild). Only fetch if discord.js handed us a raw object.
+      const member =
+        typeof interaction.member?.roles?.add === "function"
+          ? interaction.member
+          : await interaction.guild.members.fetch(interaction.user.id);
+      const joinRole = joinRoleId ? interaction.guild.roles.cache.get(joinRoleId) : null;
+      const alreadyVerified = member.roles.cache.has(verifiedRole.id);
 
-      if (!verifiedRole) {
-        return interaction.reply({
-          content: "The verified role no longer exists. Please contact an administrator to re-run `/setup`.",
-          flags: MessageFlags.Ephemeral,
-        });
-      }
+      if (!alreadyVerified) await member.roles.add(verifiedRole, "Verified via button");
+      if (joinRole && member.roles.cache.has(joinRole.id)) await member.roles.remove(joinRole, "Verified via button");
 
-      await member.roles.add(verifiedRole);
-      if (joinRoleId) {
-        const joinRole = interaction.guild.roles.cache.get(joinRoleId);
-        if (joinRole && member.roles.cache.has(joinRoleId)) {
-          await member.roles.remove(joinRole);
-        }
-      }
-
-      return interaction.reply({
-        content: "Verification complete. Access granted.",
-        flags: MessageFlags.Ephemeral,
+      return interaction.editReply({
+        content: alreadyVerified ? "You're already verified." : "Verification complete. Access granted.",
       });
     } catch (err) {
-      console.error(err);
-      return interaction.reply({
-        content: "Could not assign verified role. Ensure the bot role is positioned above the target role.",
-        flags: MessageFlags.Ephemeral,
+      console.error(`[AeroBot] Verify failed for ${interaction.user.tag}:`, err);
+      return interaction.editReply({
+        content: "Could not assign the verified role. Please contact an administrator (the bot's role must be above the verified role).",
       });
     }
   }
@@ -1193,24 +1320,31 @@ client.on("interactionCreate", async (interaction) => {
     const categoryId = config.tickets?.categoryId;
     const helperRoleId = config.tickets?.helperRoleId;
 
+    // Channel creation can exceed Discord's 3s response window
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+
     // Channel name is sanitized the same way for creation and the duplicate check
     // (usernames may contain "." etc., which would otherwise never match and allow duplicates)
     const channelName = `ticket-${interaction.user.username.toLowerCase().replace(/[^a-z0-9_-]/g, "") || interaction.user.id}`;
+    // The owner's id goes in the topic so the check still works if they rename.
+    const ownerTag = `Ticket owner: ${interaction.user.id}`;
 
     // Check if user already has an open ticket
     const existingTicket = interaction.guild.channels.cache.find(
-      (c) => c.name === channelName && (!categoryId || c.parentId === categoryId)
+      (c) =>
+        c.type === ChannelType.GuildText &&
+        (c.name === channelName || (c.topic || "").includes(ownerTag)) &&
+        (!categoryId || c.parentId === categoryId)
     );
 
     if (existingTicket) {
-      return interaction.reply({
-        content: `You already have an open ticket in <#${existingTicket.id}>.`,
-        flags: MessageFlags.Ephemeral,
-      });
+      return interaction.editReply({ content: `You already have an open ticket in <#${existingTicket.id}>.` });
     }
 
-    // Channel creation can exceed Discord's 3s response window
-    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    if (ticketsBeingCreated.has(interaction.user.id)) {
+      return interaction.editReply({ content: "Your ticket is already being created, one moment." });
+    }
+    ticketsBeingCreated.add(interaction.user.id);
 
     try {
 
@@ -1258,6 +1392,7 @@ client.on("interactionCreate", async (interaction) => {
         name: channelName,
         type: ChannelType.GuildText,
         parent: categoryId || undefined,
+        topic: ownerTag,
         permissionOverwrites,
       });
 
@@ -1292,6 +1427,8 @@ client.on("interactionCreate", async (interaction) => {
       return interaction.editReply({
         content: "Error creating ticket channel. Check bot channel management permissions.",
       });
+    } finally {
+      ticketsBeingCreated.delete(interaction.user.id);
     }
   }
 
@@ -1301,20 +1438,33 @@ client.on("interactionCreate", async (interaction) => {
   if (interaction.isButton() && interaction.customId === "button_close_ticket") {
     config = loadConfig();
     const transcriptChannelId = config.tickets?.transcriptChannelId;
+    const channel = interaction.channel;
+
+    // Sanity check: only ever delete ticket channels
+    if (!channel?.name?.startsWith("ticket-")) {
+      return interaction.reply({ content: "❌ This is not a ticket channel.", flags: MessageFlags.Ephemeral });
+    }
+    if (ticketsBeingClosed.has(channel.id)) {
+      return interaction.reply({ content: "This ticket is already closing.", flags: MessageFlags.Ephemeral });
+    }
+    ticketsBeingClosed.add(channel.id);
 
     await interaction.reply({
       content: "Saving transcript and closing ticket in 5 seconds...",
     });
 
     try {
-      // Sanity check: only ever delete ticket channels
-      if (!interaction.channel.name.startsWith("ticket-")) {
-        return interaction.editReply({ content: "❌ This is not a ticket channel." });
+      // Fetch the whole conversation for the transcript (100 per request, up to 1000)
+      const collected = [];
+      let before;
+      for (let page = 0; page < 10; page++) {
+        const batch = await channel.messages.fetch({ limit: 100, ...(before ? { before } : {}) });
+        if (batch.size === 0) break;
+        collected.push(...batch.values());
+        before = batch.last().id;
+        if (batch.size < 100) break;
       }
-
-      // Fetch messages for transcript
-      const messages = await interaction.channel.messages.fetch({ limit: 100 });
-      const sorted = Array.from(messages.values()).reverse();
+      const sorted = collected.sort((a, b) => a.createdTimestamp - b.createdTimestamp);
 
       let transcriptText = `--- TICKET TRANSCRIPT ---\n`;
       transcriptText += `Channel: #${interaction.channel.name}\n`;
@@ -1332,13 +1482,13 @@ client.on("interactionCreate", async (interaction) => {
         const transcriptChannel = interaction.guild.channels.cache.get(transcriptChannelId);
         if (transcriptChannel && transcriptChannel.isTextBased()) {
           const attachment = new AttachmentBuilder(Buffer.from(transcriptText, "utf-8"), {
-            name: `${interaction.channel.name}-transcript.txt`,
+            name: `${channel.name}-transcript.txt`,
           });
 
           const logEmbed = new EmbedBuilder()
             .setTitle("Ticket Closed")
             .addFields(
-              { name: "Ticket", value: interaction.channel.name, inline: true },
+              { name: "Ticket", value: channel.name, inline: true },
               { name: "Closed By", value: interaction.user.tag, inline: true }
             )
             .setColor(0xef4444)
@@ -1350,14 +1500,16 @@ client.on("interactionCreate", async (interaction) => {
 
       setTimeout(async () => {
         try {
-          await interaction.channel.delete();
+          await channel.delete(`Ticket closed by ${interaction.user.tag}`);
         } catch (e) {
-          console.error("Error deleting channel:", e);
+          ticketsBeingClosed.delete(channel.id);
+          console.error("[AeroBot] Error deleting ticket channel:", e);
         }
       }, 5000);
     } catch (err) {
       // Channel is NOT deleted here, so no conversation is lost without a transcript
-      console.error("Error generating transcript:", err);
+      ticketsBeingClosed.delete(channel.id);
+      console.error("[AeroBot] Error generating transcript:", err);
       await interaction
         .editReply({ content: "❌ Failed to save the transcript, so the ticket was left open. Check the bot's permissions and try again." })
         .catch(() => {});
@@ -1383,8 +1535,7 @@ client.on("interactionCreate", async (interaction) => {
         flags: MessageFlags.Ephemeral,
       });
     }
-    await interaction.channel.send(buildPanelOverview(panel));
-    return interaction.reply({ content: "✅ Scripts panel posted.", flags: MessageFlags.Ephemeral });
+    return postPanelHere(interaction, panel);
   }
 
   // /embedmaker — admin-only editor for the scripts panel.
@@ -1398,6 +1549,19 @@ client.on("interactionCreate", async (interaction) => {
     return interaction.reply(buildPanelEditor(loadPanel()));
   }
 
+  // Every editor control (buttons, selects, modals) is admin-only. Reply instead
+  // of silently returning, or the click shows "This interaction failed".
+  if (
+    (interaction.isButton() || interaction.isStringSelectMenu() || interaction.isModalSubmit()) &&
+    interaction.customId.startsWith("em_") &&
+    !isOwner
+  ) {
+    return interaction.reply({
+      content: "Only the server owner or administrators can use the embed maker.",
+      flags: MessageFlags.Ephemeral,
+    });
+  }
+
   // Editor: back to the editor view.
   if (interaction.isButton() && interaction.customId === "em_manage_back") {
     return interaction.update(buildPanelEditor(loadPanel()));
@@ -1405,7 +1569,6 @@ client.on("interactionCreate", async (interaction) => {
 
   // Editor: "Add script" -> modal.
   if (interaction.isButton() && interaction.customId === "em_add") {
-    if (!isOwner) return;
     return interaction.showModal(buildScriptModal("em_add_modal"));
   }
 
@@ -1544,13 +1707,11 @@ client.on("interactionCreate", async (interaction) => {
 
   // Editor: post the panel into the channel.
   if (interaction.isButton() && interaction.customId === "em_post") {
-    if (!isOwner) return;
     const panel = loadPanel();
     if (panel.scripts.length === 0) {
       return interaction.reply({ content: "Add at least one script first.", flags: MessageFlags.Ephemeral });
     }
-    await interaction.channel.send(buildPanelOverview(panel));
-    return interaction.reply({ content: "✅ Scripts panel posted to this channel.", flags: MessageFlags.Ephemeral });
+    return postPanelHere(interaction, panel);
   }
 
   // Public panel: a script button swaps the message to that script's features.
@@ -1559,16 +1720,42 @@ client.on("interactionCreate", async (interaction) => {
     return interaction.update(buildScriptFeatures(loadPanel(), id));
   }
 
-  // Public panel: "Back to all scripts".
+  // Public panel: "Back to all scripts". Inside the editor's (ephemeral) preview,
+  // keep the "Back to editor" row so the admin isn't stranded.
   if (interaction.isButton() && interaction.customId === "svback") {
-    return interaction.update(buildPanelOverview(loadPanel()));
+    const inPreview = Boolean(interaction.message?.flags?.has(MessageFlags.Ephemeral));
+    return interaction.update(buildPanelOverview(loadPanel(), { withEditorBack: inPreview }));
   }
-});
+}
 
 client.on("error", (err) => console.error("[AeroBot] Client error:", err));
 process.on("unhandledRejection", (err) => console.error("[AeroBot] Unhandled rejection:", err));
 
-if (token) {
+async function start() {
+  if (!token) {
+    console.log("[AeroBot] No token provided in config.json. Add token to start bot.");
+    return;
+  }
+
+  const lock = await acquireSingleInstanceLock();
+  if (!lock) {
+    const pid = await readLockOwnerPid();
+    console.error(
+      `[AeroBot] Another copy of the bot is already running${pid ? ` (PID ${pid})` : ""}. ` +
+        "Two copies fight over every button click and cause 'Unknown interaction' errors."
+    );
+    console.error("[AeroBot] Stop it first with:  npm run stop   (then start again)");
+    process.exit(1);
+  }
+
+  const shutdown = (signal) => {
+    console.log(`[AeroBot] ${signal} received, shutting down.`);
+    client.destroy().finally(() => process.exit(0));
+    setTimeout(() => process.exit(0), 3000).unref();
+  };
+  process.once("SIGINT", () => shutdown("SIGINT"));
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+
   client.login(token).catch((err) => {
     console.error(`[AeroBot] Login failed: ${err.message}`);
     if (/disallowed intents/i.test(err.message)) {
@@ -1578,6 +1765,19 @@ if (token) {
     }
     process.exit(1);
   });
-} else {
-  console.log("[AeroBot] No token provided in config.json. Add token to start bot.");
 }
+
+module.exports = {
+  client,
+  handleInteraction,
+  handleInteractionError,
+  buildPanelOverview,
+  buildScriptFeatures,
+  buildPanelEditor,
+  buildScriptModal,
+  loadPanel,
+  parseFeatures,
+  LOCK_PORT,
+};
+
+if (require.main === module) start();

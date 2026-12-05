@@ -5,6 +5,7 @@
   "main": "bot.js",
   "scripts": {
     "start": "node bot.js",
+    "stop": "node stop.js",
     "deploy": "node deploy-commands.js"
   },
   "dependencies": {

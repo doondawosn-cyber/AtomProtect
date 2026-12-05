@@ -1,8 +1,8 @@
 // tests/unit/discord-and-ip.test.ts
 // The Discord identity cookie must not expose the Discord access token, and private / malformed
 // IPs must never be sent to the IP lookup provider.
-import { describe, it, expect } from "vitest";
-import { signIdentity, readIdentity } from "@/lib/discord-oauth";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { signIdentity, readIdentity, checkMembership } from "@/lib/discord-oauth";
 import { createSignedToken } from "@/lib/anti-bypass";
 import { isPrivateIp, lookupIpIntel } from "@/lib/ip-intel";
 
@@ -35,6 +35,60 @@ describe("Discord identity cookie", () => {
     payload.at = payload.at.slice(0, -2) + (payload.at.endsWith("A") ? "BB" : "AA");
     const forged = createSignedToken(payload);
     expect(readIdentity(reqWith(forged))).toBeNull();
+  });
+});
+
+describe("Discord membership check", () => {
+  const VERIFIED = "1552656349240758302";
+  const respond = (status: number, body: unknown, headers: Record<string, string> = {}) =>
+    new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", ...headers } });
+
+  beforeEach(() => {
+    vi.stubEnv("DISCORD_GUILD_ID", "1534602413850230864");
+    vi.stubEnv("DISCORD_VERIFIED_ROLE_ID", VERIFIED);
+  });
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  });
+
+  it("maps Discord's answers to statuses", async () => {
+    const cases: Array<[Response, string]> = [
+      [respond(200, { roles: [VERIFIED] }), "verified"],
+      [respond(200, { roles: ["1552654629345427598"] }), "not_verified"],
+      [respond(200, { roles: [VERIFIED], pending: true }), "not_verified"],
+      [respond(404, { code: 10004 }), "not_member"],
+      [respond(401, { code: 0 }), "reauth"],
+      [respond(500, {}), "error"],
+    ];
+    for (const [res, expected] of cases) {
+      vi.stubGlobal("fetch", vi.fn().mockResolvedValue(res));
+      expect(await checkMembership("tok")).toBe(expected);
+    }
+  });
+
+  it("sends a DiscordBot User-Agent", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(respond(200, { roles: [VERIFIED] }));
+    vi.stubGlobal("fetch", fetchMock);
+    await checkMembership("tok");
+    expect(fetchMock.mock.calls[0][1].headers["User-Agent"]).toMatch(/^DiscordBot /);
+  });
+
+  it("waits out a short rate limit once, then reports the real answer", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(respond(429, { retry_after: 0.05 }))
+      .mockResolvedValueOnce(respond(200, { roles: [VERIFIED] }));
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await checkMembership("tok")).toBe("verified");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports error (try again) on a long rate limit instead of waiting", async () => {
+    const fetchMock = vi.fn().mockResolvedValue(respond(429, { retry_after: 30 }));
+    vi.stubGlobal("fetch", fetchMock);
+    expect(await checkMembership("tok")).toBe("error");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });
 

@@ -5,7 +5,7 @@ import { getClientIp } from "@/lib/ip";
 import { antiBypassService, createSignedToken, verifySignedToken } from "@/lib/anti-bypass";
 import { HWID_RE, HWID_RESET_COOLDOWN_HOURS, normalizeHwid } from "@/lib/store";
 import { adminAlert } from "@/lib/alerts";
-import { checkMembership, discordConfigured, readIdentity } from "@/lib/discord-oauth";
+import { DISCORD_ID_COOKIE, checkMembership, discordConfigured, readIdentity } from "@/lib/discord-oauth";
 import { lookupIpIntel } from "@/lib/ip-intel";
 
 // Per-key proof-of-ownership cookie so the full key is only re-shown to the browser that claimed it.
@@ -251,6 +251,14 @@ export async function POST(req: NextRequest) {
         );
       }
       const membership = await checkMembership(who.accessToken);
+      if (membership === "reauth") {
+        const res = NextResponse.json(
+          { error: "Your Discord sign-in expired. Press Verify with Discord again.", discord_required: true },
+          { status: 401 }
+        );
+        res.cookies.set({ name: DISCORD_ID_COOKIE, value: "", path: "/", maxAge: 0 });
+        return res;
+      }
       if (membership === "not_member") {
         return NextResponse.json(
           { error: "Join our Discord server first, then try again.", discord_status: membership },

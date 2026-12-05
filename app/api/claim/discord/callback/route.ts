@@ -33,19 +33,20 @@ export async function GET(req: NextRequest) {
   if (state?.s) back.searchParams.set("script", state.s);
   if (state?.h) back.searchParams.set("hwid", state.h);
 
-  const finish = (status: string, identity?: { id: string; tag: string; accessToken: string }) => {
+  const finish = (status: string, identity?: { id: string; tag: string; accessToken: string; ttlSec: number }) => {
     back.searchParams.set("discord", status);
     const res = NextResponse.redirect(back);
     res.cookies.set({ name: DISCORD_STATE_COOKIE, value: "", path: "/", maxAge: 0 });
     if (identity) {
+      const ttl = Math.min(DISCORD_ID_TTL_SEC, identity.ttlSec);
       res.cookies.set({
         name: DISCORD_ID_COOKIE,
-        value: signIdentity(identity.id, identity.tag, identity.accessToken),
+        value: signIdentity(identity.id, identity.tag, identity.accessToken, ttl),
         httpOnly: true,
         secure: isHttps(req),
         sameSite: "lax",
         path: "/",
-        maxAge: DISCORD_ID_TTL_SEC,
+        maxAge: ttl,
       });
     }
     return res;
@@ -66,6 +67,7 @@ export async function GET(req: NextRequest) {
   if (!user) return finish("failed");
 
   const membership = await checkMembership(user.accessToken);
+  if (membership === "reauth") return finish("failed"); // token rejected right after issuing it
   // Identity (incl. access token) is stored either way so the page can poll membership and the
   // claim API can re-check live before handing out a key.
   return finish(membership, user);
